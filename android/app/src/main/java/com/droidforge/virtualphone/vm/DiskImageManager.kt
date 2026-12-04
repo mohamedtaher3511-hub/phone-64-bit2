@@ -155,7 +155,8 @@ class DiskImageManager(private val context: Context) {
                     errorMessage = "Truncated QCOW2 v3 header"
                 )
             }
-            val headerLength = buf.getInt(96)
+            val refcountOrder = buf.getInt(96)
+            val headerLength = buf.getInt(100)
             if (headerLength < MIN_QCOW2_V3_HEADER_BYTES) {
                 return Qcow2ValidationResult(
                     valid = false,
@@ -163,7 +164,7 @@ class DiskImageManager(private val context: Context) {
                     clusterBits = clusterBits,
                     virtualSizeBytes = virtualSize,
                     fileSizeBytes = totalFileSize,
-                    errorMessage = "Invalid QCOW2 v3 header_length=$headerLength"
+                    errorMessage = "Invalid QCOW2 v3 header_length=$headerLength (expected >= 104)"
                 )
             }
         }

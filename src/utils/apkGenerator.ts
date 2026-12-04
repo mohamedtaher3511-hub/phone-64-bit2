@@ -770,7 +770,8 @@ class DiskImageManager(private val context: Context) {
                     errorMessage = "Truncated QCOW2 v3 header"
                 )
             }
-            val headerLength = buf.getInt(96)
+            val refcountOrder = buf.getInt(96)
+            val headerLength = buf.getInt(100)
             if (headerLength < MIN_QCOW2_V3_HEADER_BYTES) {
                 return Qcow2ValidationResult(
                     valid = false,
@@ -778,7 +779,7 @@ class DiskImageManager(private val context: Context) {
                     clusterBits = clusterBits,
                     virtualSizeBytes = virtualSize,
                     fileSizeBytes = totalFileSize,
-                    errorMessage = "Invalid QCOW2 v3 header_length=\$headerLength"
+                    errorMessage = "Invalid QCOW2 v3 header_length=\$headerLength (expected >= 104)"
                 )
             }
         }
@@ -1494,15 +1495,7 @@ class UbuntuDownloadManager(private val context: Context) {
                                 downloaded += n
                                 windowBytes += n
 
-                                // Fast-fail if first bytes are HTML/error instead of QCOW2
-                                if (!appendMode && downloaded >= 104L && (downloaded - n) < 104L) {
-                                    val preHeader = ByteArray(104)
-                                    val hdrRead = FileInputStream(partFile).use { fis -> fis.read(preHeader) }
-                                    val preVal = diskManager.validateQcow2Header(preHeader, hdrRead, maxOf(expectedTotal, hdrRead.toLong()))
-                                    if (!preVal.valid) {
-                                        throw IOException("Downloaded stream is not valid QCOW2: \${preVal.errorMessage}")
-                                    }
-                                }
+
 
                                 val now = System.currentTimeMillis()
                                 val elapsedMs = now - windowStartMs

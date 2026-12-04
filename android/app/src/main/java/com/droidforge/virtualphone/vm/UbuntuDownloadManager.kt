@@ -338,15 +338,7 @@ class UbuntuDownloadManager(private val context: Context) {
                                 downloaded += n
                                 windowBytes += n
 
-                                // Fast-fail if first bytes are HTML/error instead of QCOW2
-                                if (!appendMode && downloaded >= 104L && (downloaded - n) < 104L) {
-                                    val preHeader = ByteArray(104)
-                                    val hdrRead = FileInputStream(partFile).use { fis -> fis.read(preHeader) }
-                                    val preVal = diskManager.validateQcow2Header(preHeader, hdrRead, maxOf(expectedTotal, hdrRead.toLong()))
-                                    if (!preVal.valid) {
-                                        throw IOException("Downloaded stream is not valid QCOW2: ${preVal.errorMessage}")
-                                    }
-                                }
+
 
                                 val now = System.currentTimeMillis()
                                 val elapsedMs = now - windowStartMs
