@@ -196,6 +196,10 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeIsProcessAlive(
     if (pid <= 0) return JNI_FALSE;
     std::lock_guard<std::mutex> lock(g_proc_mutex);
 
+    if (g_has_exited && g_qemu_pid != pid) {
+        return JNI_FALSE;
+    }
+
     int status = 0;
     pid_t result = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
     if (result == 0) {
@@ -224,7 +228,7 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeGetLastExitCode(
     return static_cast<jint>(g_last_exit_code);
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeReadOutput(
         JNIEnv* env,
         jobject /* this */,
@@ -237,11 +241,11 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeReadOutput(
     if (fd < 0) return nullptr;
 
     char buffer[4096];
-    std::string collected;
+    std::vector<jbyte> collected;
     while (true) {
         ssize_t n = read(fd, buffer, sizeof(buffer));
         if (n > 0) {
-            collected.append(buffer, static_cast<size_t>(n));
+            collected.insert(collected.end(), buffer, buffer + n);
             if (collected.size() >= 32768) break;
         } else if (n == 0) {
             std::lock_guard<std::mutex> lock(g_proc_mutex);
@@ -257,9 +261,12 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeReadOutput(
     }
 
     if (collected.empty()) {
-        return env->NewStringUTF("");
+        return env->NewByteArray(0);
     }
-    return env->NewStringUTF(collected.c_str());
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(collected.size()));
+    if (!out) return nullptr;
+    env->SetByteArrayRegion(out, 0, static_cast<jsize>(collected.size()), collected.data());
+    return out;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -299,35 +306,69 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStopQemu(
     if (pid <= 0) return -1;
     pid_t target = static_cast<pid_t>(pid);
 
+    {
+        std::lock_guard<std::mutex> lock(g_proc_mutex);
+        if (g_has_exited && g_qemu_pid != target) {
+            close_all_pipes_locked();
+            return static_cast<jint>(g_last_exit_code);
+        }
+    }
+
     int sig = forceKill ? SIGKILL : SIGTERM;
-    if (kill(target, sig) != 0 && errno != ESRCH) {
-        ALOGE("kill(%d, %d) failed: %s", pid, sig, strerror(errno));
+    if (kill(target, sig) != 0) {
+        if (errno != ESRCH) {
+            ALOGE("kill(%d, %d) failed: %s", pid, sig, strerror(errno));
+            return -2;
+        }
     }
 
-    int status = 0;
-    pid_t reaped = 0;
-    for (int i = 0; i < 20; ++i) {
-        reaped = waitpid(target, &status, WNOHANG);
-        if (reaped != 0) break;
-        usleep(100000);
+    int finalExitCode = -1;
+    bool reapedDone = false;
+
+    for (int i = 0; i < 40; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(g_proc_mutex);
+            if (g_has_exited) {
+                finalExitCode = g_last_exit_code;
+                reapedDone = true;
+                break;
+            }
+            int status = 0;
+            pid_t w = waitpid(target, &status, WNOHANG);
+            if (w == target) {
+                g_last_exit_code = decode_wait_status(status);
+                g_has_exited = true;
+                finalExitCode = g_last_exit_code;
+                reapedDone = true;
+                break;
+            } else if (w < 0 && errno == ECHILD) {
+                reapedDone = true;
+                finalExitCode = g_has_exited ? g_last_exit_code : -1;
+                break;
+            }
+        }
+        usleep(50000);
     }
 
-    if (reaped == 0) {
-        ALOGI("QEMU pid=%d did not exit after SIGTERM, sending SIGKILL", pid);
+    if (!reapedDone) {
+        ALOGI("QEMU pid=%d did not exit after SIGTERM, escalating to SIGKILL", pid);
         kill(target, SIGKILL);
-        reaped = waitpid(target, &status, 0);
+        int status = 0;
+        pid_t w = waitpid(target, &status, 0);
+        std::lock_guard<std::mutex> lock(g_proc_mutex);
+        if (w == target) {
+            g_last_exit_code = decode_wait_status(status);
+            g_has_exited = true;
+        }
+        finalExitCode = g_last_exit_code;
     }
-
-    int exitCode = (reaped == target) ? decode_wait_status(status) : 0;
 
     std::lock_guard<std::mutex> lock(g_proc_mutex);
     if (g_qemu_pid == target) {
         g_qemu_pid = -1;
     }
-    g_last_exit_code = exitCode;
-    g_has_exited = true;
     close_all_pipes_locked();
 
-    ALOGI("Stopped QEMU pid=%d, final exitCode=%d", pid, exitCode);
-    return static_cast<jint>(exitCode);
+    ALOGI("Stopped QEMU pid=%d, final exitCode=%d", pid, finalExitCode);
+    return static_cast<jint>(finalExitCode);
 }

@@ -376,6 +376,10 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeIsProcessAlive(
     if (pid <= 0) return JNI_FALSE;
     std::lock_guard<std::mutex> lock(g_proc_mutex);
 
+    if (g_has_exited && g_qemu_pid != pid) {
+        return JNI_FALSE;
+    }
+
     int status = 0;
     pid_t result = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
     if (result == 0) {
@@ -404,7 +408,7 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeGetLastExitCode(
     return static_cast<jint>(g_last_exit_code);
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeReadOutput(
         JNIEnv* env,
         jobject /* this */,
@@ -417,11 +421,11 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeReadOutput(
     if (fd < 0) return nullptr;
 
     char buffer[4096];
-    std::string collected;
+    std::vector<jbyte> collected;
     while (true) {
         ssize_t n = read(fd, buffer, sizeof(buffer));
         if (n > 0) {
-            collected.append(buffer, static_cast<size_t>(n));
+            collected.insert(collected.end(), buffer, buffer + n);
             if (collected.size() >= 32768) break;
         } else if (n == 0) {
             std::lock_guard<std::mutex> lock(g_proc_mutex);
@@ -437,9 +441,12 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeReadOutput(
     }
 
     if (collected.empty()) {
-        return env->NewStringUTF("");
+        return env->NewByteArray(0);
     }
-    return env->NewStringUTF(collected.c_str());
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(collected.size()));
+    if (!out) return nullptr;
+    env->SetByteArrayRegion(out, 0, static_cast<jsize>(collected.size()), collected.data());
+    return out;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -479,37 +486,71 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStopQemu(
     if (pid <= 0) return -1;
     pid_t target = static_cast<pid_t>(pid);
 
+    {
+        std::lock_guard<std::mutex> lock(g_proc_mutex);
+        if (g_has_exited && g_qemu_pid != target) {
+            close_all_pipes_locked();
+            return static_cast<jint>(g_last_exit_code);
+        }
+    }
+
     int sig = forceKill ? SIGKILL : SIGTERM;
-    if (kill(target, sig) != 0 && errno != ESRCH) {
-        ALOGE("kill(%d, %d) failed: %s", pid, sig, strerror(errno));
+    if (kill(target, sig) != 0) {
+        if (errno != ESRCH) {
+            ALOGE("kill(%d, %d) failed: %s", pid, sig, strerror(errno));
+            return -2;
+        }
     }
 
-    int status = 0;
-    pid_t reaped = 0;
-    for (int i = 0; i < 20; ++i) {
-        reaped = waitpid(target, &status, WNOHANG);
-        if (reaped != 0) break;
-        usleep(100000);
+    int finalExitCode = -1;
+    bool reapedDone = false;
+
+    for (int i = 0; i < 40; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(g_proc_mutex);
+            if (g_has_exited) {
+                finalExitCode = g_last_exit_code;
+                reapedDone = true;
+                break;
+            }
+            int status = 0;
+            pid_t w = waitpid(target, &status, WNOHANG);
+            if (w == target) {
+                g_last_exit_code = decode_wait_status(status);
+                g_has_exited = true;
+                finalExitCode = g_last_exit_code;
+                reapedDone = true;
+                break;
+            } else if (w < 0 && errno == ECHILD) {
+                reapedDone = true;
+                finalExitCode = g_has_exited ? g_last_exit_code : -1;
+                break;
+            }
+        }
+        usleep(50000);
     }
 
-    if (reaped == 0) {
-        ALOGI("QEMU pid=%d did not exit after SIGTERM, sending SIGKILL", pid);
+    if (!reapedDone) {
+        ALOGI("QEMU pid=%d did not exit after SIGTERM, escalating to SIGKILL", pid);
         kill(target, SIGKILL);
-        reaped = waitpid(target, &status, 0);
+        int status = 0;
+        pid_t w = waitpid(target, &status, 0);
+        std::lock_guard<std::mutex> lock(g_proc_mutex);
+        if (w == target) {
+            g_last_exit_code = decode_wait_status(status);
+            g_has_exited = true;
+        }
+        finalExitCode = g_last_exit_code;
     }
-
-    int exitCode = (reaped == target) ? decode_wait_status(status) : 0;
 
     std::lock_guard<std::mutex> lock(g_proc_mutex);
     if (g_qemu_pid == target) {
         g_qemu_pid = -1;
     }
-    g_last_exit_code = exitCode;
-    g_has_exited = true;
     close_all_pipes_locked();
 
-    ALOGI("Stopped QEMU pid=%d, final exitCode=%d", pid, exitCode);
-    return static_cast<jint>(exitCode);
+    ALOGI("Stopped QEMU pid=%d, final exitCode=%d", pid, finalExitCode);
+    return static_cast<jint>(finalExitCode);
 }
 `,
 
@@ -557,7 +598,7 @@ class GuestVmEngine(private val context: Context) {
     private external fun nativeStartQemu(qemuPath: String, args: Array<String>): Int
     private external fun nativeIsProcessAlive(pid: Int): Boolean
     private external fun nativeGetLastExitCode(): Int
-    private external fun nativeReadOutput(readStderr: Boolean): String?
+    private external fun nativeReadOutput(readStderr: Boolean): ByteArray?
     private external fun nativeWriteStdin(input: String): Boolean
     private external fun nativeStopQemu(pid: Int, forceKill: Boolean): Int
 
@@ -582,6 +623,23 @@ class GuestVmEngine(private val context: Context) {
 
     fun isQemuBinaryInstalled(): Boolean {
         return nativeFileExistsExecutable(getNativeQemuBinaryPath())
+    }
+
+    fun createDiskImage(outputPath: String, sizeGb: Int): Pair<Boolean, String> {
+        val qemuImg = getNativeQemuImgPath()
+        if (!nativeFileExistsExecutable(qemuImg)) {
+            return false to "libqemu-img.so not found or not executable at \$qemuImg"
+        }
+        return try {
+            val proc = ProcessBuilder(qemuImg, "create", "-f", "qcow2", outputPath, "\${sizeGb}G")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            (code == 0) to out.ifBlank { "qemu-img exited with code \$code" }
+        } catch (e: Exception) {
+            false to (e.message ?: "qemu-img execution failed")
+        }
     }
 
     fun buildQemuArguments(config: VmLaunchConfig): Array<String> {
@@ -677,26 +735,33 @@ class GuestVmEngine(private val context: Context) {
         return pid
     }
 
+    private fun drainPipes(listener: VmEventListener) {
+        val outBytes = nativeReadOutput(false)
+        if (outBytes != null && outBytes.isNotEmpty()) {
+            outBytes.toString(Charsets.UTF_8)
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .forEach { listener.onOutput(it, false) }
+        }
+
+        val errBytes = nativeReadOutput(true)
+        if (errBytes != null && errBytes.isNotEmpty()) {
+            errBytes.toString(Charsets.UTF_8)
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .forEach { listener.onOutput(it, true) }
+        }
+    }
+
     private fun startProcessMonitor(pid: Int, listener: VmEventListener) {
         monitoring.set(true)
         ioExecutor.execute {
             try {
                 while (monitoring.get()) {
-                    val outChunk = nativeReadOutput(false)
-                    if (!outChunk.isNullOrEmpty()) {
-                        outChunk.lineSequence().filter { it.isNotEmpty() }.forEach {
-                            listener.onOutput(it, false)
-                        }
-                    }
-
-                    val errChunk = nativeReadOutput(true)
-                    if (!errChunk.isNullOrEmpty()) {
-                        errChunk.lineSequence().filter { it.isNotEmpty() }.forEach {
-                            listener.onOutput(it, true)
-                        }
-                    }
+                    drainPipes(listener)
 
                     if (!nativeIsProcessAlive(pid)) {
+                        drainPipes(listener)
                         val exitCode = nativeGetLastExitCode()
                         currentPid = -1
                         monitoring.set(false)
@@ -731,6 +796,7 @@ class GuestVmEngine(private val context: Context) {
         return try {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
                 socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                socket.soTimeout = 3000
                 val reader = BufferedReader(InputStreamReader(socket.inputStream))
                 val writer = socket.outputStream.bufferedWriter()
                 val greeting = reader.readLine()
@@ -749,7 +815,7 @@ class GuestVmEngine(private val context: Context) {
 
     fun stopVirtualMachine(force: Boolean = false, listener: VmEventListener? = null): Int {
         val pid = currentPid
-        if (pid <= 0) return 0
+        if (pid <= 0) return -1
         monitoring.set(false)
         val exitCode = nativeStopQemu(pid, force)
         currentPid = -1
@@ -824,9 +890,23 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private lateinit var vmEngine: GuestVmEngine
 
+    private fun extractAssetIfNeeded(assetPath: String, destFile: File) {
+        if (destFile.exists()) return
+        try {
+            assets.open(assetPath).use { input ->
+                destFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        } catch (_: Exception) {
+            // Optional asset may not be bundled in non-UEFI builds
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         vmEngine = GuestVmEngine(applicationContext)
+        extractAssetIfNeeded("qemu/edk2-aarch64-code.fd", File(filesDir, "edk2-aarch64-code.fd"))
         enableEdgeToEdge()
 
         setContent {
@@ -869,6 +949,11 @@ class MainActivity : ComponentActivity() {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "Binary (\${vmEngine.getNativeQemuBinaryPath()}): \${if (qemuInstalled) "READY" else "MISSING"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = "Disk (\${File(diskPath).name}): \${if (File(diskPath).exists()) "PRESENT" else "MISSING (push guest image to filesDir)"}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )
@@ -957,18 +1042,24 @@ class MainActivity : ComponentActivity() {
 `,
 
     'scripts/build-qemu-android.sh': `#!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+
+# Reproducible Android NDK cross-compilation script for official QEMU 9.1.0 (aarch64-softmmu)
+# Target Android ABI: arm64-v8a (API 29+)
 
 ROOT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="\${1:-$ROOT_DIR}"
 BUILD_DIR="\${BUILD_DIR:-$ROOT_DIR/.qemu-build-arm64}"
 SYSROOT="$BUILD_DIR/sysroot"
 SRC_DIR="$BUILD_DIR/src"
+CROSS_BIN="$BUILD_DIR/cross-bin"
 JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a"
 ASSETS_QEMU_DIR="$ANDROID_DIR/app/src/main/assets/qemu"
 
 QEMU_VERSION="9.1.0"
 QEMU_URL="https://download.qemu.org/qemu-\${QEMU_VERSION}.tar.xz"
+QEMU_SHA256="816b7022a8ba7c2ac30e2e0cf973e826f6bcc8505339603212c5ede8e94d7834"
+
 ZLIB_VERSION="1.3.1"
 LIBFFI_VERSION="3.4.6"
 PCRE2_VERSION="10.44"
@@ -979,144 +1070,270 @@ LIBSLIRP_VERSION="4.8.0"
 API_LEVEL="\${ANDROID_API_LEVEL:-29}"
 JOBS="\${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
-if [[ -z "\${ANDROID_NDK_HOME:-}" ]]; then
-  if [[ -n "\${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
-    ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+resolve_ndk() {
+  if [[ -n "\${ANDROID_NDK_HOME:-}" && -d "$ANDROID_NDK_HOME" ]]; then
+    echo "$ANDROID_NDK_HOME"
+    return 0
   fi
+  for sdk_root in "\${ANDROID_HOME:-}" "\${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+    if [[ -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
+      local found
+      found="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+      if [[ -n "$found" && -d "$found" ]]; then
+        echo "$found"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+ANDROID_NDK_HOME="$(resolve_ndk || true)"
+if [[ -z "$ANDROID_NDK_HOME" || ! -d "$ANDROID_NDK_HOME" ]]; then
+  echo "ERROR: Android NDK directory could not be located." >&2
+  exit 1
 fi
 
-TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-export CC="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang"
-export CXX="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang++"
-export AR="$TOOLCHAIN/bin/llvm-ar"
-export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
-export STRIP="$TOOLCHAIN/bin/llvm-strip"
-export NM="$TOOLCHAIN/bin/llvm-nm"
-export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
-export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-export CFLAGS="-O2 -fPIC -D__ANDROID_API__=\${API_LEVEL} -I$SYSROOT/include"
-export CXXFLAGS="$CFLAGS"
-export LDFLAGS="-L$SYSROOT/lib"
+HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+HOST_ARCH="$(uname -m)"
+if [[ "$HOST_OS" == "linux" && "$HOST_ARCH" == "x86_64" ]]; then
+  HOST_TAG="linux-x86_64"
+else
+  HOST_TAG="\${HOST_OS}-\${HOST_ARCH}"
+fi
 
-mkdir -p "$BUILD_DIR" "$SYSROOT/lib/pkgconfig" "$SRC_DIR" "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
+TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG"
+if [[ ! -d "$TOOLCHAIN" ]]; then
+  echo "ERROR: NDK LLVM toolchain not found at $TOOLCHAIN" >&2
+  exit 1
+fi
+
+TARGET_CC="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang"
+TARGET_CXX="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang++"
+NDK_AR="$TOOLCHAIN/bin/llvm-ar"
+NDK_RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+NDK_STRIP="$TOOLCHAIN/bin/llvm-strip"
+NDK_NM="$TOOLCHAIN/bin/llvm-nm"
+NDK_OBJCOPY="$TOOLCHAIN/bin/llvm-objcopy"
+NDK_READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+for tool in "$TARGET_CC" "$TARGET_CXX" "$NDK_AR" "$NDK_RANLIB" "$NDK_STRIP" "$NDK_NM" "$NDK_READELF"; do
+  if [[ ! -x "$tool" ]]; then
+    echo "ERROR: Required NDK tool missing or non-executable: $tool" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$BUILD_DIR" "$SYSROOT/lib/pkgconfig" "$SRC_DIR" "$CROSS_BIN" "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
+
+ANDROID_PKG_CONFIG="$BUILD_DIR/android-pkg-config"
+cat > "$ANDROID_PKG_CONFIG" <<EOF
+#!/usr/bin/env bash
+unset PKG_CONFIG_PATH
+export PKG_CONFIG_DIR=""
+export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
+export PKG_CONFIG_SYSROOT_DIR=""
+exec pkg-config "\\$@"
+EOF
+chmod +x "$ANDROID_PKG_CONFIG"
+
+ln -sf "$TARGET_CC" "$CROSS_BIN/aarch64-linux-android-cc"
+ln -sf "$TARGET_CC" "$CROSS_BIN/aarch64-linux-android-gcc"
+ln -sf "$TARGET_CXX" "$CROSS_BIN/aarch64-linux-android-cxx"
+ln -sf "$TARGET_CXX" "$CROSS_BIN/aarch64-linux-android-g++"
+ln -sf "$NDK_AR" "$CROSS_BIN/aarch64-linux-android-ar"
+ln -sf "$NDK_RANLIB" "$CROSS_BIN/aarch64-linux-android-ranlib"
+ln -sf "$NDK_STRIP" "$CROSS_BIN/aarch64-linux-android-strip"
+ln -sf "$NDK_NM" "$CROSS_BIN/aarch64-linux-android-nm"
+ln -sf "$NDK_OBJCOPY" "$CROSS_BIN/aarch64-linux-android-objcopy"
+ln -sf "$ANDROID_PKG_CONFIG" "$CROSS_BIN/aarch64-linux-android-pkg-config"
+
+NATIVE_FILE="$BUILD_DIR/linux-host-native.txt"
+cat > "$NATIVE_FILE" <<EOF
+[binaries]
+c = 'gcc'
+cpp = 'g++'
+ar = 'ar'
+strip = 'strip'
+pkgconfig = 'pkg-config'
+EOF
 
 CROSS_FILE="$BUILD_DIR/android-aarch64-cross.txt"
 cat > "$CROSS_FILE" <<EOF
 [binaries]
-c = '$CC'
-cpp = '$CXX'
-ar = '$AR'
-strip = '$STRIP'
-nm = '$NM'
-pkg-config = 'pkg-config'
+c = '$TARGET_CC'
+cpp = '$TARGET_CXX'
+ar = '$NDK_AR'
+strip = '$NDK_STRIP'
+nm = '$NDK_NM'
+pkgconfig = '$ANDROID_PKG_CONFIG'
 
 [built-in options]
-c_args = ['-O2', '-fPIC', '-D__ANDROID_API__=\${API_LEVEL}', '-I$SYSROOT/include']
-cpp_args = ['-O2', '-fPIC', '-D__ANDROID_API__=\${API_LEVEL}', '-I$SYSROOT/include']
+c_args = ['-O2', '-fPIC', '-I$SYSROOT/include']
+cpp_args = ['-O2', '-fPIC', '-I$SYSROOT/include']
 c_link_args = ['-L$SYSROOT/lib']
 cpp_link_args = ['-L$SYSROOT/lib']
 
 [host_machine]
 system = 'android'
 cpu_family = 'aarch64'
-cpu = 'armv8-a'
+cpu = 'aarch64'
 endian = 'little'
 
 [properties]
 needs_exe_wrapper = true
-have_c99_snprintf = true
-have_c99_vsnprintf = true
-have_unix98_printf = true
-strtod_works = true
-va_copy = true
-can_working_pthread_mutex_timedlock_default = true
-have_threads = 'posix'
+growing_stack = false
 EOF
 
 download_and_extract() {
   local name="$1"
   local url="$2"
+  local expected_sha256="\${3:-}"
   local archive="$BUILD_DIR/$(basename "$url")"
   if [[ ! -d "$SRC_DIR/$name" ]]; then
     if [[ ! -f "$archive" ]]; then
       curl -fSL --retry 3 -o "$archive" "$url"
+    fi
+    if [[ -n "$expected_sha256" ]]; then
+      echo "\${expected_sha256}  $archive" | sha256sum -c -
     fi
     mkdir -p "$SRC_DIR/$name"
     tar -xf "$archive" -C "$SRC_DIR/$name" --strip-components=1
   fi
 }
 
+verify_static_aarch64_archive() {
+  local lib_path="$1"
+  local pkg_name="\${2:-}"
+  if [[ ! -f "$lib_path" ]]; then
+    echo "ERROR: Expected static archive missing: $lib_path" >&2
+    exit 1
+  fi
+  local first_obj
+  first_obj="$("$NDK_AR" t "$lib_path" | grep '\\.o$' | head -n 1 || true)"
+  if [[ -z "$first_obj" ]]; then
+    echo "ERROR: Static archive $lib_path contains no object files." >&2
+    exit 1
+  fi
+  local tmp_verify="$BUILD_DIR/verify-obj"
+  mkdir -p "$tmp_verify"
+  (
+    cd "$tmp_verify"
+    "$NDK_AR" x "$lib_path" "$first_obj"
+    "$NDK_READELF" -h "$first_obj" | grep -q "AArch64"
+    rm -f "$tmp_verify/$first_obj"
+  )
+  if [[ -n "$pkg_name" ]]; then
+    "$ANDROID_PKG_CONFIG" --exists --print-errors "$pkg_name"
+  fi
+}
+
 if [[ ! -f "$SYSROOT/lib/libz.a" ]]; then
   download_and_extract "zlib" "https://github.com/madler/zlib/releases/download/v\${ZLIB_VERSION}/zlib-\${ZLIB_VERSION}.tar.gz"
-  pushd "$SRC_DIR/zlib" >/dev/null
-  CHOST=aarch64-linux-android ./configure --prefix="$SYSROOT" --static
-  make -j"$JOBS" && make install
-  popd >/dev/null
+  (
+    cd "$SRC_DIR/zlib"
+    export CC="$TARGET_CC" AR="$NDK_AR" RANLIB="$NDK_RANLIB" CFLAGS="-O2 -fPIC"
+    CHOST=aarch64-linux-android ./configure --prefix="$SYSROOT" --static
+    make -j"$JOBS" && make install
+  )
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libz.a" "zlib"
 
 if [[ ! -f "$SYSROOT/lib/libffi.a" ]]; then
   download_and_extract "libffi" "https://github.com/libffi/libffi/releases/download/v\${LIBFFI_VERSION}/libffi-\${LIBFFI_VERSION}.tar.gz"
-  pushd "$SRC_DIR/libffi" >/dev/null
-  ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --enable-static --disable-shared --disable-docs
-  make -j"$JOBS" && make install
-  popd >/dev/null
+  (
+    cd "$SRC_DIR/libffi"
+    sed -i 's/\`$CC[^\`]*-print-multi-os-directory\`/./g' configure
+    export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP"
+    export CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC"
+    ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --libdir="$SYSROOT/lib" --enable-static --disable-shared --disable-docs --with-pic
+    make -j"$JOBS" && make install
+  )
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libffi.a" "libffi"
 
 if [[ ! -f "$SYSROOT/lib/libpcre2-8.a" ]]; then
   download_and_extract "pcre2" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-\${PCRE2_VERSION}/pcre2-\${PCRE2_VERSION}.tar.gz"
-  pushd "$SRC_DIR/pcre2" >/dev/null
-  ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --enable-static --disable-shared --enable-pcre2-8 --disable-pcre2grep-jit
-  make -j"$JOBS" && make install
-  popd >/dev/null
+  (
+    cd "$SRC_DIR/pcre2"
+    export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP" CFLAGS="-O2 -fPIC"
+    ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --libdir="$SYSROOT/lib" --enable-static --disable-shared --enable-pcre2-8 --disable-pcre2grep-jit --with-pic
+    make -j"$JOBS" && make install
+  )
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libpcre2-8.a" "libpcre2-8"
+
+unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH || true
 
 if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
   download_and_extract "glib" "https://download.gnome.org/sources/glib/2.80/glib-\${GLIB_VERSION}.tar.xz"
-  meson setup "$BUILD_DIR/build-glib" "$SRC_DIR/glib" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --default-library=static -Dlibmount=disabled -Dselinux=disabled -Dtests=false -Dglib_debug=disabled -Dman-pages=disabled -Dnls=disabled
+  rm -rf "$BUILD_DIR/build-glib"
+  meson setup "$BUILD_DIR/build-glib" "$SRC_DIR/glib" --native-file "$NATIVE_FILE" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --libdir=lib --default-library=static -Dlibmount=disabled -Dselinux=disabled -Dtests=false -Dglib_debug=disabled -Dman-pages=disabled -Dnls=disabled
   ninja -C "$BUILD_DIR/build-glib" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-glib"
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libglib-2.0.a" "glib-2.0"
 
 if [[ ! -f "$SYSROOT/lib/libpixman-1.a" ]]; then
   download_and_extract "pixman" "https://www.cairographics.org/releases/pixman-\${PIXMAN_VERSION}.tar.gz"
-  meson setup "$BUILD_DIR/build-pixman" "$SRC_DIR/pixman" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --default-library=static -Dlibpng=disabled -Dtests=disabled -Dopenmp=disabled
+  rm -rf "$BUILD_DIR/build-pixman"
+  meson setup "$BUILD_DIR/build-pixman" "$SRC_DIR/pixman" --native-file "$NATIVE_FILE" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --libdir=lib --default-library=static -Dlibpng=disabled -Dtests=disabled -Dopenmp=disabled
   ninja -C "$BUILD_DIR/build-pixman" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-pixman"
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libpixman-1.a" "pixman-1"
 
 if [[ ! -f "$SYSROOT/lib/libslirp.a" ]]; then
   download_and_extract "libslirp" "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v\${LIBSLIRP_VERSION}/libslirp-v\${LIBSLIRP_VERSION}.tar.gz"
-  meson setup "$BUILD_DIR/build-slirp" "$SRC_DIR/libslirp" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --default-library=static
+  rm -rf "$BUILD_DIR/build-slirp"
+  meson setup "$BUILD_DIR/build-slirp" "$SRC_DIR/libslirp" --native-file "$NATIVE_FILE" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --libdir=lib --default-library=static
   ninja -C "$BUILD_DIR/build-slirp" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-slirp"
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libslirp.a" "slirp"
 
-download_and_extract "qemu" "$QEMU_URL"
+download_and_extract "qemu" "$QEMU_URL" "$QEMU_SHA256"
 QEMU_BUILD="$BUILD_DIR/build-qemu"
+rm -rf "$QEMU_BUILD"
 mkdir -p "$QEMU_BUILD"
-pushd "$QEMU_BUILD" >/dev/null
-"$SRC_DIR/qemu/configure" \
-  --cross-prefix=aarch64-linux-android- \
-  --cc="$CC" --cxx="$CXX" --host-cc=gcc \
-  --prefix="$SYSROOT/qemu-out" \
-  --target-list=aarch64-softmmu \
-  --enable-tcg --enable-tools --enable-slirp --enable-fdt=internal \
-  --disable-kvm --disable-sdl --disable-gtk --disable-dbus-display --disable-curses --disable-brlapi --disable-guest-agent --disable-vhost-user --disable-docs --disable-werror \
-  --extra-cflags="-O2 -fPIE -D__ANDROID_API__=\${API_LEVEL} -I$SYSROOT/include" \
-  --extra-ldflags="-pie -L$SYSROOT/lib"
-ninja -j"$JOBS" qemu-system-aarch64 qemu-img
-popd >/dev/null
+(
+  cd "$QEMU_BUILD"
+  export PATH="$CROSS_BIN:$PATH"
+  export PKG_CONFIG="$ANDROID_PKG_CONFIG"
+  export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
+  unset PKG_CONFIG_PATH
+
+  "$SRC_DIR/qemu/configure" \\
+    --cross-prefix=aarch64-linux-android- \\
+    --cc="$TARGET_CC" --cxx="$TARGET_CXX" --host-cc=gcc \\
+    --prefix="$SYSROOT/qemu-out" \\
+    --target-list=aarch64-softmmu \\
+    --with-coroutine=sigaltstack \\
+    --enable-tcg --enable-tools --enable-slirp --enable-fdt=internal \\
+    --disable-kvm --disable-sdl --disable-gtk --disable-dbus-display --disable-curses --disable-brlapi --disable-guest-agent --disable-vhost-user --disable-docs --disable-werror \\
+    --extra-cflags="-O2 -fPIE -I$SYSROOT/include" \\
+    --extra-ldflags="-pie -L$SYSROOT/lib"
+  ninja -j"$JOBS" qemu-system-aarch64 qemu-img
+)
 
 cp "$QEMU_BUILD/qemu-system-aarch64" "$JNILIBS_DIR/libqemu-system-aarch64.so"
 cp "$QEMU_BUILD/qemu-img" "$JNILIBS_DIR/libqemu-img.so"
-"$STRIP" "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
+"$NDK_STRIP" "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
+chmod 0755 "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
 
 if [[ -f "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" ]]; then
   bzip2 -dc "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" > "$ASSETS_QEMU_DIR/edk2-aarch64-code.fd"
 fi
 
-file "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
-readelf -h "$JNILIBS_DIR/libqemu-system-aarch64.so" | grep -E "Class:|Machine:|Type:"
+for out_bin in "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"; do
+  test -x "$out_bin"
+  file "$out_bin"
+  "$NDK_READELF" -h "$out_bin" | grep -q "ELF64"
+  "$NDK_READELF" -h "$out_bin" | grep -q "AArch64"
+  "$NDK_READELF" -l "$out_bin" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
+  "$NDK_READELF" -d "$out_bin" | grep "NEEDED" || true
+  sha256sum "$out_bin"
+done
 `,
 
     '.github/workflows/build-apks.yml': `name: Build Native QEMU 9.1 ARM64 Android APK
@@ -1138,6 +1355,7 @@ jobs:
 
       - name: Install native build dependencies
         run: |
+          set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \\
             build-essential curl xz-utils bzip2 git pkg-config \\
@@ -1155,41 +1373,89 @@ jobs:
         with:
           packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
 
-      - name: Cross-compile official QEMU 9.1.0 for Android arm64-v8a
-        env:
-          ANDROID_NDK_HOME: \${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+      - name: Resolve deterministic Android SDK & NDK paths
+        shell: bash
         run: |
+          set -Eeuo pipefail
+          SDK_DIR="\${ANDROID_HOME:-\${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+          fi
+          test -d "$NDK_DIR"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Cross-compile official QEMU 9.1.0 for Android arm64-v8a
+        shell: bash
+        run: |
+          set -Eeuo pipefail
           chmod +x scripts/build-qemu-android.sh
-          bash scripts/build-qemu-android.sh . | tee qemu-build-verification.txt
+          bash scripts/build-qemu-android.sh . 2>&1 | tee qemu-build-verification.txt
+
+      - name: Verify compiled QEMU binaries exist before Gradle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for bin in libqemu-system-aarch64.so libqemu-img.so; do
+            test -f "app/src/main/jniLibs/arm64-v8a/$bin"
+            test -x "app/src/main/jniLibs/arm64-v8a/$bin"
+          done
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build & verify Android APK with embedded QEMU 9.1.0
-        env:
-          ANDROID_NDK_HOME: \${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+      - name: Build Android APK with embedded QEMU 9.1.0
+        shell: bash
         run: |
+          set -Eeuo pipefail
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
-          ./gradlew assembleDebug -PREQUIRE_QEMU_BINARY=ON
+          ./gradlew assembleDebug -PREQUIRE_QEMU_BINARY=ON 2>&1 | tee gradle-build.log
 
       - name: Verify APK contents & ELF architecture
+        shell: bash
         run: |
-          mkdir -p output_apks
+          set -Eeuo pipefail
+          mkdir -p output_apks apk-verify-tmp
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
           unzip -l "$APK_PATH" | tee apk-contents.txt
           grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" apk-contents.txt
           grep -q "lib/arm64-v8a/libqemu_native_bridge.so" apk-contents.txt
+          grep -q "lib/arm64-v8a/libqemu-img.so" apk-contents.txt
+          unzip -oq "$APK_PATH" "lib/arm64-v8a/*.so" -d apk-verify-tmp
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for so in apk-verify-tmp/lib/arm64-v8a/*.so; do
+            file "$so"
+            "$READELF" -h "$so" | grep -q "AArch64"
+            sha256sum "$so"
+          done | tee apk-elf-verification.txt
           cp "$APK_PATH" output_apks/Virtual-Phone-ARM64.apk
+          sha256sum output_apks/Virtual-Phone-ARM64.apk | tee apk-metadata.txt
 
-      - name: Upload ARM64 APK Artifact
+      - name: Upload Diagnostic Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-logs
+          if-no-files-found: warn
+          path: |
+            qemu-build-verification.txt
+            gradle-build.log
+            apk-contents.txt
+            apk-elf-verification.txt
+            apk-metadata.txt
+            .qemu-build-arm64/build-glib/meson-logs/meson-log.txt
+
+      - name: Upload Verified ARM64 APK Artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Virtual-Smartphone-ARM64-QEMU9.1
-          path: |
-            output_apks/Virtual-Phone-ARM64.apk
-            qemu-build-verification.txt
-            apk-contents.txt
+          if-no-files-found: error
+          path: output_apks/Virtual-Phone-ARM64.apk
 `,
 
     'README.md': `# DroidForge Pro — Native QEMU 9.1 ARM64 Virtual Smartphone

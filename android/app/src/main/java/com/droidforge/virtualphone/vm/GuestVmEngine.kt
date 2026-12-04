@@ -42,7 +42,7 @@ class GuestVmEngine(private val context: Context) {
     private external fun nativeStartQemu(qemuPath: String, args: Array<String>): Int
     private external fun nativeIsProcessAlive(pid: Int): Boolean
     private external fun nativeGetLastExitCode(): Int
-    private external fun nativeReadOutput(readStderr: Boolean): String?
+    private external fun nativeReadOutput(readStderr: Boolean): ByteArray?
     private external fun nativeWriteStdin(input: String): Boolean
     private external fun nativeStopQemu(pid: Int, forceKill: Boolean): Int
 
@@ -67,6 +67,23 @@ class GuestVmEngine(private val context: Context) {
 
     fun isQemuBinaryInstalled(): Boolean {
         return nativeFileExistsExecutable(getNativeQemuBinaryPath())
+    }
+
+    fun createDiskImage(outputPath: String, sizeGb: Int): Pair<Boolean, String> {
+        val qemuImg = getNativeQemuImgPath()
+        if (!nativeFileExistsExecutable(qemuImg)) {
+            return false to "libqemu-img.so not found or not executable at $qemuImg"
+        }
+        return try {
+            val proc = ProcessBuilder(qemuImg, "create", "-f", "qcow2", outputPath, "${sizeGb}G")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            (code == 0) to out.ifBlank { "qemu-img exited with code $code" }
+        } catch (e: Exception) {
+            false to (e.message ?: "qemu-img execution failed")
+        }
     }
 
     fun buildQemuArguments(config: VmLaunchConfig): Array<String> {
@@ -162,26 +179,33 @@ class GuestVmEngine(private val context: Context) {
         return pid
     }
 
+    private fun drainPipes(listener: VmEventListener) {
+        val outBytes = nativeReadOutput(false)
+        if (outBytes != null && outBytes.isNotEmpty()) {
+            outBytes.toString(Charsets.UTF_8)
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .forEach { listener.onOutput(it, false) }
+        }
+
+        val errBytes = nativeReadOutput(true)
+        if (errBytes != null && errBytes.isNotEmpty()) {
+            errBytes.toString(Charsets.UTF_8)
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .forEach { listener.onOutput(it, true) }
+        }
+    }
+
     private fun startProcessMonitor(pid: Int, listener: VmEventListener) {
         monitoring.set(true)
         ioExecutor.execute {
             try {
                 while (monitoring.get()) {
-                    val outChunk = nativeReadOutput(false)
-                    if (!outChunk.isNullOrEmpty()) {
-                        outChunk.lineSequence().filter { it.isNotEmpty() }.forEach {
-                            listener.onOutput(it, false)
-                        }
-                    }
-
-                    val errChunk = nativeReadOutput(true)
-                    if (!errChunk.isNullOrEmpty()) {
-                        errChunk.lineSequence().filter { it.isNotEmpty() }.forEach {
-                            listener.onOutput(it, true)
-                        }
-                    }
+                    drainPipes(listener)
 
                     if (!nativeIsProcessAlive(pid)) {
+                        drainPipes(listener)
                         val exitCode = nativeGetLastExitCode()
                         currentPid = -1
                         monitoring.set(false)
@@ -216,6 +240,7 @@ class GuestVmEngine(private val context: Context) {
         return try {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
                 socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                socket.soTimeout = 3000
                 val reader = BufferedReader(InputStreamReader(socket.inputStream))
                 val writer = socket.outputStream.bufferedWriter()
                 val greeting = reader.readLine()
@@ -234,7 +259,7 @@ class GuestVmEngine(private val context: Context) {
 
     fun stopVirtualMachine(force: Boolean = false, listener: VmEventListener? = null): Int {
         val pid = currentPid
-        if (pid <= 0) return 0
+        if (pid <= 0) return -1
         monitoring.set(false)
         val exitCode = nativeStopQemu(pid, force)
         currentPid = -1

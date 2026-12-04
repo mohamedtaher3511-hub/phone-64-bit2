@@ -20,9 +20,23 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private lateinit var vmEngine: GuestVmEngine
 
+    private fun extractAssetIfNeeded(assetPath: String, destFile: File) {
+        if (destFile.exists()) return
+        try {
+            assets.open(assetPath).use { input ->
+                destFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        } catch (_: Exception) {
+            // Optional asset may not be bundled in non-UEFI builds
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         vmEngine = GuestVmEngine(applicationContext)
+        extractAssetIfNeeded("qemu/edk2-aarch64-code.fd", File(filesDir, "edk2-aarch64-code.fd"))
         enableEdgeToEdge()
 
         setContent {
@@ -65,6 +79,11 @@ class MainActivity : ComponentActivity() {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "Binary (${vmEngine.getNativeQemuBinaryPath()}): ${if (qemuInstalled) "READY" else "MISSING"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = "Disk (${File(diskPath).name}): ${if (File(diskPath).exists()) "PRESENT" else "MISSING (push guest image to filesDir)"}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )

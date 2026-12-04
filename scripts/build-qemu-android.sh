@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 # Reproducible Android NDK cross-compilation script for official QEMU 9.1.0 (aarch64-softmmu)
 # Target Android ABI: arm64-v8a (API 29+)
@@ -9,11 +9,14 @@ ANDROID_DIR="${1:-$ROOT_DIR/android}"
 BUILD_DIR="${BUILD_DIR:-$ROOT_DIR/.qemu-build-arm64}"
 SYSROOT="$BUILD_DIR/sysroot"
 SRC_DIR="$BUILD_DIR/src"
+CROSS_BIN="$BUILD_DIR/cross-bin"
 JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a"
 ASSETS_QEMU_DIR="$ANDROID_DIR/app/src/main/assets/qemu"
 
 QEMU_VERSION="9.1.0"
 QEMU_URL="https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"
+QEMU_SHA256="816b7022a8ba7c2ac30e2e0cf973e826f6bcc8505339603212c5ede8e94d7834"
+
 ZLIB_VERSION="1.3.1"
 LIBFFI_VERSION="3.4.6"
 PCRE2_VERSION="10.44"
@@ -24,14 +27,28 @@ LIBSLIRP_VERSION="4.8.0"
 API_LEVEL="${ANDROID_API_LEVEL:-29}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
-if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-  if [[ -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
-    ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+# Deterministic Android NDK discovery
+resolve_ndk() {
+  if [[ -n "${ANDROID_NDK_HOME:-}" && -d "$ANDROID_NDK_HOME" ]]; then
+    echo "$ANDROID_NDK_HOME"
+    return 0
   fi
-fi
+  for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+    if [[ -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
+      local found
+      found="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+      if [[ -n "$found" && -d "$found" ]]; then
+        echo "$found"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
 
-if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "$ANDROID_NDK_HOME" ]]; then
-  echo "ERROR: ANDROID_NDK_HOME is not set or does not exist." >&2
+ANDROID_NDK_HOME="$(resolve_ndk || true)"
+if [[ -z "$ANDROID_NDK_HOME" || ! -d "$ANDROID_NDK_HOME" ]]; then
+  echo "ERROR: Android NDK directory could not be located." >&2
   exit 1
 fi
 
@@ -49,61 +66,104 @@ if [[ ! -d "$TOOLCHAIN" ]]; then
   exit 1
 fi
 
-export CC="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang"
-export CXX="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang++"
-export AR="$TOOLCHAIN/bin/llvm-ar"
-export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
-export STRIP="$TOOLCHAIN/bin/llvm-strip"
-export NM="$TOOLCHAIN/bin/llvm-nm"
+TARGET_CC="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang"
+TARGET_CXX="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang++"
+NDK_AR="$TOOLCHAIN/bin/llvm-ar"
+NDK_RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+NDK_STRIP="$TOOLCHAIN/bin/llvm-strip"
+NDK_NM="$TOOLCHAIN/bin/llvm-nm"
+NDK_OBJCOPY="$TOOLCHAIN/bin/llvm-objcopy"
+NDK_READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+for tool in "$TARGET_CC" "$TARGET_CXX" "$NDK_AR" "$NDK_RANLIB" "$NDK_STRIP" "$NDK_NM" "$NDK_READELF"; do
+  if [[ ! -x "$tool" ]]; then
+    echo "ERROR: Required NDK tool missing or non-executable: $tool" >&2
+    exit 1
+  fi
+done
+
+echo "==> Using Android NDK: $ANDROID_NDK_HOME"
+echo "==> Using Target CC:   $TARGET_CC"
+"$TARGET_CC" --version | head -n 2
+
+mkdir -p "$BUILD_DIR" "$SYSROOT/lib/pkgconfig" "$SRC_DIR" "$CROSS_BIN" "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
+
+# Isolated pkg-config wrapper that NEVER resolves x86_64 host system .pc files
+ANDROID_PKG_CONFIG="$BUILD_DIR/android-pkg-config"
+cat > "$ANDROID_PKG_CONFIG" <<EOF
+#!/usr/bin/env bash
+unset PKG_CONFIG_PATH
+export PKG_CONFIG_DIR=""
 export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
-export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-export CFLAGS="-O2 -fPIC -D__ANDROID_API__=${API_LEVEL} -I$SYSROOT/include"
-export CXXFLAGS="$CFLAGS"
-export LDFLAGS="-L$SYSROOT/lib"
+export PKG_CONFIG_SYSROOT_DIR=""
+exec pkg-config "\$@"
+EOF
+chmod +x "$ANDROID_PKG_CONFIG"
 
-mkdir -p "$BUILD_DIR" "$SYSROOT/lib/pkgconfig" "$SRC_DIR" "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
+# Cross-prefix wrapper directory so QEMU configure finds NDK llvm-* tools
+ln -sf "$TARGET_CC" "$CROSS_BIN/aarch64-linux-android-cc"
+ln -sf "$TARGET_CC" "$CROSS_BIN/aarch64-linux-android-gcc"
+ln -sf "$TARGET_CXX" "$CROSS_BIN/aarch64-linux-android-cxx"
+ln -sf "$TARGET_CXX" "$CROSS_BIN/aarch64-linux-android-g++"
+ln -sf "$NDK_AR" "$CROSS_BIN/aarch64-linux-android-ar"
+ln -sf "$NDK_RANLIB" "$CROSS_BIN/aarch64-linux-android-ranlib"
+ln -sf "$NDK_STRIP" "$CROSS_BIN/aarch64-linux-android-strip"
+ln -sf "$NDK_NM" "$CROSS_BIN/aarch64-linux-android-nm"
+ln -sf "$NDK_OBJCOPY" "$CROSS_BIN/aarch64-linux-android-objcopy"
+ln -sf "$ANDROID_PKG_CONFIG" "$CROSS_BIN/aarch64-linux-android-pkg-config"
 
+# Native build-machine file for Meson (build host is Linux x86_64)
+NATIVE_FILE="$BUILD_DIR/linux-host-native.txt"
+cat > "$NATIVE_FILE" <<EOF
+[binaries]
+c = 'gcc'
+cpp = 'g++'
+ar = 'ar'
+strip = 'strip'
+pkgconfig = 'pkg-config'
+EOF
+
+# Target cross-file for Meson (Android arm64-v8a; omit -D__ANDROID_API__ so Clang does not emit -Wmacro-redefined under -Werror)
 CROSS_FILE="$BUILD_DIR/android-aarch64-cross.txt"
 cat > "$CROSS_FILE" <<EOF
 [binaries]
-c = '$CC'
-cpp = '$CXX'
-ar = '$AR'
-strip = '$STRIP'
-nm = '$NM'
-pkg-config = 'pkg-config'
+c = '$TARGET_CC'
+cpp = '$TARGET_CXX'
+ar = '$NDK_AR'
+strip = '$NDK_STRIP'
+nm = '$NDK_NM'
+pkgconfig = '$ANDROID_PKG_CONFIG'
 
 [built-in options]
-c_args = ['-O2', '-fPIC', '-D__ANDROID_API__=${API_LEVEL}', '-I$SYSROOT/include']
-cpp_args = ['-O2', '-fPIC', '-D__ANDROID_API__=${API_LEVEL}', '-I$SYSROOT/include']
+c_args = ['-O2', '-fPIC', '-I$SYSROOT/include']
+cpp_args = ['-O2', '-fPIC', '-I$SYSROOT/include']
 c_link_args = ['-L$SYSROOT/lib']
 cpp_link_args = ['-L$SYSROOT/lib']
 
 [host_machine]
 system = 'android'
 cpu_family = 'aarch64'
-cpu = 'armv8-a'
+cpu = 'aarch64'
 endian = 'little'
 
 [properties]
 needs_exe_wrapper = true
-have_c99_snprintf = true
-have_c99_vsnprintf = true
-have_unix98_printf = true
-strtod_works = true
-va_copy = true
-can_working_pthread_mutex_timedlock_default = true
-have_threads = 'posix'
+growing_stack = false
 EOF
 
 download_and_extract() {
   local name="$1"
   local url="$2"
+  local expected_sha256="${3:-}"
   local archive="$BUILD_DIR/$(basename "$url")"
   if [[ ! -d "$SRC_DIR/$name" ]]; then
     if [[ ! -f "$archive" ]]; then
       echo "==> Downloading $url"
       curl -fSL --retry 3 -o "$archive" "$url"
+    fi
+    if [[ -n "$expected_sha256" ]]; then
+      echo "==> Verifying SHA256 for $(basename "$archive")"
+      echo "${expected_sha256}  $archive" | sha256sum -c -
     fi
     echo "==> Extracting $archive"
     mkdir -p "$SRC_DIR/$name"
@@ -111,42 +171,108 @@ download_and_extract() {
   fi
 }
 
+verify_static_aarch64_archive() {
+  local lib_path="$1"
+  local pkg_name="${2:-}"
+  if [[ ! -f "$lib_path" ]]; then
+    echo "ERROR: Expected static archive missing: $lib_path" >&2
+    exit 1
+  fi
+  local first_obj
+  first_obj="$("$NDK_AR" t "$lib_path" | grep '\.o$' | head -n 1 || true)"
+  if [[ -z "$first_obj" ]]; then
+    echo "ERROR: Static archive $lib_path contains no object files." >&2
+    exit 1
+  fi
+  local tmp_verify="$BUILD_DIR/verify-obj"
+  mkdir -p "$tmp_verify"
+  (
+    cd "$tmp_verify"
+    "$NDK_AR" x "$lib_path" "$first_obj"
+    "$NDK_READELF" -h "$first_obj" | grep -q "AArch64"
+    rm -f "$tmp_verify/$first_obj"
+  )
+  if [[ -n "$pkg_name" ]]; then
+    "$ANDROID_PKG_CONFIG" --exists --print-errors "$pkg_name"
+    local pc_flags
+    pc_flags="$("$ANDROID_PKG_CONFIG" --cflags --libs "$pkg_name")"
+    echo "Verified AArch64 archive $lib_path | pkg-config($pkg_name): $pc_flags"
+  else
+    echo "Verified AArch64 archive $lib_path"
+  fi
+}
+
 # 1. zlib (static)
 if [[ ! -f "$SYSROOT/lib/libz.a" ]]; then
   download_and_extract "zlib" "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"
-  pushd "$SRC_DIR/zlib" >/dev/null
-  CHOST=aarch64-linux-android ./configure --prefix="$SYSROOT" --static
-  make -j"$JOBS"
-  make install
-  popd >/dev/null
+  (
+    cd "$SRC_DIR/zlib"
+    export CC="$TARGET_CC" AR="$NDK_AR" RANLIB="$NDK_RANLIB"
+    export CFLAGS="-O2 -fPIC"
+    CHOST=aarch64-linux-android ./configure --prefix="$SYSROOT" --static
+    make -j"$JOBS"
+    make install
+  )
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libz.a" "zlib"
 
-# 2. libffi (static)
+# 2. libffi (static) — patch out GCC-only -print-multi-os-directory check that fails on NDK Clang
 if [[ ! -f "$SYSROOT/lib/libffi.a" ]]; then
   download_and_extract "libffi" "https://github.com/libffi/libffi/releases/download/v${LIBFFI_VERSION}/libffi-${LIBFFI_VERSION}.tar.gz"
-  pushd "$SRC_DIR/libffi" >/dev/null
-  ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --enable-static --disable-shared --disable-docs
-  make -j"$JOBS"
-  make install
-  popd >/dev/null
+  (
+    cd "$SRC_DIR/libffi"
+    sed -i 's/`$CC[^`]*-print-multi-os-directory`/./g' configure
+    export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP"
+    export CFLAGS="-O2 -fPIC"
+    export CXXFLAGS="-O2 -fPIC"
+    ./configure \
+      --host=aarch64-linux-android \
+      --prefix="$SYSROOT" \
+      --libdir="$SYSROOT/lib" \
+      --enable-static \
+      --disable-shared \
+      --disable-docs \
+      --with-pic
+    make -j"$JOBS"
+    make install
+  )
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libffi.a" "libffi"
 
 # 3. pcre2 (static)
 if [[ ! -f "$SYSROOT/lib/libpcre2-8.a" ]]; then
   download_and_extract "pcre2" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz"
-  pushd "$SRC_DIR/pcre2" >/dev/null
-  ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --enable-static --disable-shared --enable-pcre2-8 --disable-pcre2grep-jit
-  make -j"$JOBS"
-  make install
-  popd >/dev/null
+  (
+    cd "$SRC_DIR/pcre2"
+    export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP"
+    export CFLAGS="-O2 -fPIC"
+    ./configure \
+      --host=aarch64-linux-android \
+      --prefix="$SYSROOT" \
+      --libdir="$SYSROOT/lib" \
+      --enable-static \
+      --disable-shared \
+      --enable-pcre2-8 \
+      --disable-pcre2grep-jit \
+      --with-pic
+    make -j"$JOBS"
+    make install
+  )
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libpcre2-8.a" "libpcre2-8"
+
+# Unset global compiler env vars before Meson builds so build-machine tools stay native x86_64
+unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH || true
 
 # 4. glib (static)
 if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
   download_and_extract "glib" "https://download.gnome.org/sources/glib/2.80/glib-${GLIB_VERSION}.tar.xz"
+  rm -rf "$BUILD_DIR/build-glib"
   meson setup "$BUILD_DIR/build-glib" "$SRC_DIR/glib" \
+    --native-file "$NATIVE_FILE" \
     --cross-file "$CROSS_FILE" \
     --prefix="$SYSROOT" \
+    --libdir=lib \
     --default-library=static \
     -Dlibmount=disabled \
     -Dselinux=disabled \
@@ -157,13 +283,17 @@ if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
   ninja -C "$BUILD_DIR/build-glib" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-glib"
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libglib-2.0.a" "glib-2.0"
 
 # 5. pixman (static)
 if [[ ! -f "$SYSROOT/lib/libpixman-1.a" ]]; then
   download_and_extract "pixman" "https://www.cairographics.org/releases/pixman-${PIXMAN_VERSION}.tar.gz"
+  rm -rf "$BUILD_DIR/build-pixman"
   meson setup "$BUILD_DIR/build-pixman" "$SRC_DIR/pixman" \
+    --native-file "$NATIVE_FILE" \
     --cross-file "$CROSS_FILE" \
     --prefix="$SYSROOT" \
+    --libdir=lib \
     --default-library=static \
     -Dlibpng=disabled \
     -Dtests=disabled \
@@ -171,63 +301,96 @@ if [[ ! -f "$SYSROOT/lib/libpixman-1.a" ]]; then
   ninja -C "$BUILD_DIR/build-pixman" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-pixman"
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libpixman-1.a" "pixman-1"
 
 # 6. libslirp (static user-mode networking)
 if [[ ! -f "$SYSROOT/lib/libslirp.a" ]]; then
   download_and_extract "libslirp" "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v${LIBSLIRP_VERSION}/libslirp-v${LIBSLIRP_VERSION}.tar.gz"
+  rm -rf "$BUILD_DIR/build-slirp"
   meson setup "$BUILD_DIR/build-slirp" "$SRC_DIR/libslirp" \
+    --native-file "$NATIVE_FILE" \
     --cross-file "$CROSS_FILE" \
     --prefix="$SYSROOT" \
+    --libdir=lib \
     --default-library=static
   ninja -C "$BUILD_DIR/build-slirp" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-slirp"
 fi
+verify_static_aarch64_archive "$SYSROOT/lib/libslirp.a" "slirp"
 
 # 7. Official QEMU 9.1.0 (qemu-system-aarch64 + qemu-img with TCG)
-download_and_extract "qemu" "$QEMU_URL"
+download_and_extract "qemu" "$QEMU_URL" "$QEMU_SHA256"
 
 QEMU_BUILD="$BUILD_DIR/build-qemu"
+rm -rf "$QEMU_BUILD"
 mkdir -p "$QEMU_BUILD"
-pushd "$QEMU_BUILD" >/dev/null
 
-# Configure QEMU using Android NDK compilers and static dependency sysroot
-"$SRC_DIR/qemu/configure" \
-  --cross-prefix=aarch64-linux-android- \
-  --cc="$CC" \
-  --cxx="$CXX" \
-  --host-cc=gcc \
-  --prefix="$SYSROOT/qemu-out" \
-  --target-list=aarch64-softmmu \
-  --enable-tcg \
-  --enable-tools \
-  --enable-slirp \
-  --enable-fdt=internal \
-  --disable-kvm \
-  --disable-sdl \
-  --disable-gtk \
-  --disable-dbus-display \
-  --disable-curses \
-  --disable-brlapi \
-  --disable-guest-agent \
-  --disable-vhost-user \
-  --disable-docs \
-  --disable-werror \
-  --extra-cflags="-O2 -fPIE -D__ANDROID_API__=${API_LEVEL} -I$SYSROOT/include" \
-  --extra-ldflags="-pie -L$SYSROOT/lib"
+(
+  cd "$QEMU_BUILD"
+  export PATH="$CROSS_BIN:$PATH"
+  export PKG_CONFIG="$ANDROID_PKG_CONFIG"
+  export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
+  unset PKG_CONFIG_PATH
 
-ninja -j"$JOBS" qemu-system-aarch64 qemu-img
-popd >/dev/null
+  "$SRC_DIR/qemu/configure" \
+    --cross-prefix=aarch64-linux-android- \
+    --cc="$TARGET_CC" \
+    --cxx="$TARGET_CXX" \
+    --host-cc=gcc \
+    --prefix="$SYSROOT/qemu-out" \
+    --target-list=aarch64-softmmu \
+    --with-coroutine=sigaltstack \
+    --enable-tcg \
+    --enable-tools \
+    --enable-slirp \
+    --enable-fdt=internal \
+    --disable-kvm \
+    --disable-sdl \
+    --disable-gtk \
+    --disable-dbus-display \
+    --disable-curses \
+    --disable-brlapi \
+    --disable-guest-agent \
+    --disable-vhost-user \
+    --disable-docs \
+    --disable-werror \
+    --extra-cflags="-O2 -fPIE -I$SYSROOT/include" \
+    --extra-ldflags="-pie -L$SYSROOT/lib"
 
-# Package binaries into Android jniLibs/arm64-v8a with lib*.so names for W^X nativeLibraryDir execution
+  ninja -j"$JOBS" qemu-system-aarch64 qemu-img
+)
+
+for bin_name in qemu-system-aarch64 qemu-img; do
+  if [[ ! -f "$QEMU_BUILD/$bin_name" ]]; then
+    echo "ERROR: Compiled QEMU binary missing: $QEMU_BUILD/$bin_name" >&2
+    exit 1
+  fi
+done
+
 cp "$QEMU_BUILD/qemu-system-aarch64" "$JNILIBS_DIR/libqemu-system-aarch64.so"
 cp "$QEMU_BUILD/qemu-img" "$JNILIBS_DIR/libqemu-img.so"
-"$STRIP" "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
+"$NDK_STRIP" "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
+chmod 0755 "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
 
 if [[ -f "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" ]]; then
   bzip2 -dc "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" > "$ASSETS_QEMU_DIR/edk2-aarch64-code.fd"
 fi
 
-echo "==> Verification of compiled ARM64 QEMU binaries:"
-file "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
-readelf -h "$JNILIBS_DIR/libqemu-system-aarch64.so" | grep -E "Class:|Machine:|Type:"
+echo "==> Strict ELF64 AArch64 & Android Dynamic Linker Verification:"
+for out_bin in "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"; do
+  test -x "$out_bin"
+  file "$out_bin"
+  "$NDK_READELF" -h "$out_bin" | grep -E "Class:|Machine:|Type:"
+  "$NDK_READELF" -h "$out_bin" | grep -q "ELF64"
+  "$NDK_READELF" -h "$out_bin" | grep -q "AArch64"
+  "$NDK_READELF" -l "$out_bin" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
+  echo "--- Dynamic NEEDED dependencies for $(basename "$out_bin") ---"
+  "$NDK_READELF" -d "$out_bin" | grep "NEEDED" || true
+  if "$NDK_READELF" -d "$out_bin" | grep "NEEDED" | grep -qE "libc\.so\.6|libpthread\.so\.0|libglib-2\.0|libpixman"; then
+    echo "ERROR: Non-Android host shared library dependency detected in $out_bin!" >&2
+    exit 1
+  fi
+  sha256sum "$out_bin"
+done
+
 ls -lh "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
