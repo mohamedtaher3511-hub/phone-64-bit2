@@ -7,6 +7,7 @@ set -Eeuo pipefail
 
 PKG="com.droidforge.virtualphone"
 APK_PATH="${1:-output_apks/Virtual-Phone-ARM64.apk}"
+TEST_APK_PATH="${2:-output_apks/Virtual-Phone-ARM64-androidTest.apk}"
 WORK_DIR="${WORK_DIR:-.device-test-ubuntu-arm64}"
 
 UBUNTU_IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
@@ -41,7 +42,7 @@ adb install -r "$APK_PATH"
 echo "==> Verifying packaged libqemu-system-aarch64.so on device..."
 NATIVE_LIB_DIR="$(adb shell dumpsys package "$PKG" | grep -m1 'nativeLibraryDir=' | sed 's/.*nativeLibraryDir=//' | tr -d '\r\n')"
 echo "nativeLibraryDir: $NATIVE_LIB_DIR"
-adb shell ls -l "$NATIVE_LIB_DIR/arm64" "$NATIVE_LIB_DIR" 2>/dev/null || true
+adb shell ls -l "$NATIVE_LIB_DIR"
 
 mkdir -p "$WORK_DIR"
 DISK_IMG="$WORK_DIR/ubuntu-24.04-arm64.qcow2"
@@ -70,6 +71,13 @@ adb shell "run-as $PKG cp /data/local/tmp/ubuntu-24.04-arm64.qcow2 files/ubuntu-
 adb shell "run-as $PKG cp /data/local/tmp/vmlinuz-arm64 files/vmlinuz-arm64"
 adb shell "run-as $PKG cp /data/local/tmp/initrd-arm64 files/initrd-arm64"
 adb shell "run-as $PKG ls -lh files/"
+
+if [[ -f "$TEST_APK_PATH" ]]; then
+  echo "==> Installing $TEST_APK_PATH and running automated QEMU instrumentation suite..."
+  adb install -r -t "$TEST_APK_PATH"
+  adb shell am instrument -w -e class com.droidforge.virtualphone.QemuNativeInstrumentationTest \
+    "$PKG.test/androidx.test.runner.AndroidJUnitRunner"
+fi
 
 echo "==> Clearing logcat and launching DroidForge Pro MainActivity..."
 adb logcat -c

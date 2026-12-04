@@ -35,8 +35,8 @@ resolve_ndk() {
   fi
   for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
     if [[ -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
-      local found
-      found="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+      local found=""
+      found="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
       if [[ -n "$found" && -d "$found" ]]; then
         echo "$found"
         return 0
@@ -46,8 +46,7 @@ resolve_ndk() {
   return 1
 }
 
-ANDROID_NDK_HOME="$(resolve_ndk || true)"
-if [[ -z "$ANDROID_NDK_HOME" || ! -d "$ANDROID_NDK_HOME" ]]; then
+if ! ANDROID_NDK_HOME="$(resolve_ndk)"; then
   echo "ERROR: Android NDK directory could not be located." >&2
   exit 1
 fi
@@ -178,8 +177,8 @@ verify_static_aarch64_archive() {
     echo "ERROR: Expected static archive missing: $lib_path" >&2
     exit 1
   fi
-  local first_obj
-  first_obj="$("$NDK_AR" t "$lib_path" | grep '\.o$' | head -n 1 || true)"
+  local first_obj=""
+  first_obj="$("$NDK_AR" t "$lib_path" | awk '/\.o$/ { print; exit }')"
   if [[ -z "$first_obj" ]]; then
     echo "ERROR: Static archive $lib_path contains no object files." >&2
     exit 1
@@ -262,7 +261,7 @@ fi
 verify_static_aarch64_archive "$SYSROOT/lib/libpcre2-8.a" "libpcre2-8"
 
 # Unset global compiler env vars before Meson builds so build-machine tools stay native x86_64
-unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH || true
+unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH
 
 # 4. glib (static)
 if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
@@ -318,8 +317,226 @@ if [[ ! -f "$SYSROOT/lib/libslirp.a" ]]; then
 fi
 verify_static_aarch64_archive "$SYSROOT/lib/libslirp.a" "slirp"
 
-# 7. Official QEMU 9.1.0 (qemu-system-aarch64 + qemu-img with TCG)
+# 7. Official QEMU 9.1.0 (qemu-system-aarch64 + qemu-img with TCG + 9p/VirtFS)
 download_and_extract "qemu" "$QEMU_URL" "$QEMU_SHA256"
+
+# Idempotent Android Bionic patches for QEMU 9.1.0:
+# - Renames V9fsStatDotl::{st_atime_nsec, st_mtime_nsec, st_ctime_nsec} -> v9_st_*
+#   across fsdev/9p-marshal.h, fsdev/9p-iov-marshal.c, and hw/9pfs/9p.c without #undef
+#   or -Wno-error, preserving Bionic sys/stat.h macros and keeping 9p/VirtFS enabled.
+# - Adapts backends/hostmem-shm.c to memfd_create syscall under __ANDROID__ (Bionic lacks shm_open).
+# - Disables Android 12+ Bionic heap tagging in system/vl.c for TCG stability.
+echo "==> Applying & verifying QEMU 9.1.0 Android NDK compatibility patches..."
+python3 - "$SRC_DIR/qemu" <<'PYEOF'
+import os
+import re
+import sys
+
+qemu_src = sys.argv[1]
+
+def replace_exact(rel_path, old, new, already_marker):
+    full_path = os.path.join(qemu_src, rel_path)
+    with open(full_path, "r", encoding="utf-8") as f:
+        txt = f.read()
+    if already_marker in txt:
+        print(f"  [OK] {rel_path} already contains {already_marker}")
+        return
+    if old not in txt:
+        raise RuntimeError(f"Expected patch anchor not found in {rel_path}: {old[:100]!r}")
+    txt = txt.replace(old, new, 1)
+    with open(full_path, "w", encoding="utf-8") as f:
+        f.write(txt)
+    print(f"  [PATCHED] {rel_path}")
+
+replace_exact(
+    "fsdev/9p-marshal.h",
+    """    uint64_t st_atime_sec;
+    uint64_t st_atime_nsec;
+    uint64_t st_mtime_sec;
+    uint64_t st_mtime_nsec;
+    uint64_t st_ctime_sec;
+    uint64_t st_ctime_nsec;""",
+    """    uint64_t st_atime_sec;
+    uint64_t v9_st_atime_nsec;
+    uint64_t st_mtime_sec;
+    uint64_t v9_st_mtime_nsec;
+    uint64_t st_ctime_sec;
+    uint64_t v9_st_ctime_nsec;""",
+    "v9_st_atime_nsec",
+)
+
+replace_exact(
+    "fsdev/9p-iov-marshal.c",
+    """                                      statp->st_blocks, statp->st_atime_sec,
+                                      statp->st_atime_nsec,
+                                      statp->st_mtime_sec,
+                                      statp->st_mtime_nsec,
+                                      statp->st_ctime_sec,
+                                      statp->st_ctime_nsec,""",
+    """                                      statp->st_blocks, statp->st_atime_sec,
+                                      statp->v9_st_atime_nsec,
+                                      statp->st_mtime_sec,
+                                      statp->v9_st_mtime_nsec,
+                                      statp->st_ctime_sec,
+                                      statp->v9_st_ctime_nsec,""",
+    "statp->v9_st_atime_nsec",
+)
+
+replace_exact(
+    "hw/9pfs/9p.c",
+    """#ifdef CONFIG_DARWIN
+    v9lstat->st_atime_nsec = stbuf->st_atimespec.tv_nsec;
+    v9lstat->st_mtime_nsec = stbuf->st_mtimespec.tv_nsec;
+    v9lstat->st_ctime_nsec = stbuf->st_ctimespec.tv_nsec;
+#else
+    v9lstat->st_atime_nsec = stbuf->st_atim.tv_nsec;
+    v9lstat->st_mtime_nsec = stbuf->st_mtim.tv_nsec;
+    v9lstat->st_ctime_nsec = stbuf->st_ctim.tv_nsec;
+#endif""",
+    """#ifdef CONFIG_DARWIN
+    v9lstat->v9_st_atime_nsec = stbuf->st_atimespec.tv_nsec;
+    v9lstat->v9_st_mtime_nsec = stbuf->st_mtimespec.tv_nsec;
+    v9lstat->v9_st_ctime_nsec = stbuf->st_ctimespec.tv_nsec;
+#else
+    v9lstat->v9_st_atime_nsec = stbuf->st_atim.tv_nsec;
+    v9lstat->v9_st_mtime_nsec = stbuf->st_mtim.tv_nsec;
+    v9lstat->v9_st_ctime_nsec = stbuf->st_ctim.tv_nsec;
+#endif""",
+    "v9lstat->v9_st_atime_nsec",
+)
+
+replace_exact(
+    "backends/hostmem-shm.c",
+    "#include \"qemu/osdep.h\"\n#include \"sysemu/hostmem.h\"\n#include \"qapi/error.h\"",
+    "#include \"qemu/osdep.h\"\n#include \"sysemu/hostmem.h\"\n#include \"qapi/error.h\"\n#ifdef __ANDROID__\n#include <sys/syscall.h>\n#include <linux/memfd.h>\n#endif",
+    "linux/memfd.h",
+)
+
+replace_exact(
+    "backends/hostmem-shm.c",
+    """    fd = shm_open(shm_name->str, oflag, mode);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create POSIX shared memory");
+        return false;
+    }
+
+    /*
+     * We have the file descriptor, so we no longer need to expose the
+     * POSIX shared memory object. However it will remain allocated as long as
+     * there are file descriptors pointing to it.
+     */
+    shm_unlink(shm_name->str);""",
+    """#ifdef __ANDROID__
+    (void)oflag;
+    (void)mode;
+    fd = (int)syscall(__NR_memfd_create, shm_name->str + 1, MFD_CLOEXEC);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create Android memfd shared memory");
+        return false;
+    }
+#else
+    fd = shm_open(shm_name->str, oflag, mode);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create POSIX shared memory");
+        return false;
+    }
+
+    /*
+     * We have the file descriptor, so we no longer need to expose the
+     * POSIX shared memory object. However it will remain allocated as long as
+     * there are file descriptors pointing to it.
+     */
+    shm_unlink(shm_name->str);
+#endif""",
+    "__NR_memfd_create",
+)
+
+replace_exact(
+    "system/vl.c",
+    """#define MAX_VIRTIO_CONSOLES 1""",
+    """#ifdef __ANDROID__
+#include <dlfcn.h>
+#ifndef M_BIONIC_SET_HEAP_TAGGING_LEVEL
+#define M_BIONIC_SET_HEAP_TAGGING_LEVEL (-204)
+#endif
+static void android_disable_tags(void)
+{
+    void *lib_handle = dlopen("libc.so", RTLD_LAZY);
+    if (!lib_handle) {
+        return;
+    }
+    if (android_get_device_api_level() >= 31) {
+        int (*mallopt_func)(int, int) = dlsym(lib_handle, "mallopt");
+        if (mallopt_func) {
+            mallopt_func(M_BIONIC_SET_HEAP_TAGGING_LEVEL, 0);
+        }
+    } else {
+        bool (*android_mallopt)(int, void *, size_t) = dlsym(lib_handle, "android_mallopt");
+        if (android_mallopt) {
+            int level = 0;
+            android_mallopt(8, &level, sizeof(level));
+        }
+    }
+    dlclose(lib_handle);
+}
+#else
+static inline void android_disable_tags(void) {}
+#endif
+
+#define MAX_VIRTIO_CONSOLES 1""",
+    "android_disable_tags",
+)
+
+replace_exact(
+    "system/vl.c",
+    """    FILE *vmstate_dump_file = NULL;
+
+    qemu_add_opts(&qemu_drive_opts);""",
+    """    FILE *vmstate_dump_file = NULL;
+
+    android_disable_tags();
+
+    qemu_add_opts(&qemu_drive_opts);""",
+    "android_disable_tags();",
+)
+
+# Verification check: ensure ZERO conflicting st_{a,m,c}time_nsec identifiers remain in fsdev/ or hw/9pfs/
+for sub in ("fsdev", "hw/9pfs"):
+    subdir = os.path.join(qemu_src, sub)
+    for fname in sorted(os.listdir(subdir)):
+        if not fname.endswith((".c", ".h")):
+            continue
+        fpath = os.path.join(subdir, fname)
+        content = open(fpath, "r", encoding="utf-8").read()
+        hits = re.findall(r"\b(st_atime_nsec|st_mtime_nsec|st_ctime_nsec)\b", content)
+        if hits:
+            raise RuntimeError(f"Unpatched conflicting identifier(s) {hits} found in {sub}/{fname}")
+
+print("Verified: 0 conflicting st_{a,m,c}time_nsec occurrences remain in fsdev/ or hw/9pfs/.")
+PYEOF
+
+# Real NDK compiler verification: compile fsdev/9p-marshal.h alongside real Android NDK <sys/stat.h>
+echo "==> Verifying patched fsdev/9p-marshal.h against real Android NDK <sys/stat.h> macros..."
+VERIFY_9P_DIR="$BUILD_DIR/verify-9p"
+mkdir -p "$VERIFY_9P_DIR"
+sed 's|#include "p9array.h"|#define P9ARRAY_DECLARE_TYPE(T) typedef struct { T *data; } T##Array|' \
+  "$SRC_DIR/qemu/fsdev/9p-marshal.h" > "$VERIFY_9P_DIR/9p-marshal-check.h"
+cat > "$VERIFY_9P_DIR/check_9p_bionic.c" <<'EOF'
+#include <stdint.h>
+#include <sys/stat.h>
+#include "9p-marshal-check.h"
+
+void verify_v9fs_stat_dotl_with_bionic_macros(const struct stat *stbuf, V9fsStatDotl *v9) {
+    v9->v9_st_atime_nsec = (uint64_t)stbuf->st_atime_nsec;
+    v9->v9_st_mtime_nsec = (uint64_t)stbuf->st_mtime_nsec;
+    v9->v9_st_ctime_nsec = (uint64_t)stbuf->st_ctime_nsec;
+}
+EOF
+"$TARGET_CC" -Wall -Wextra -Werror -fsyntax-only -I"$VERIFY_9P_DIR" "$VERIFY_9P_DIR/check_9p_bionic.c"
+echo "Verified: Patched fsdev/9p-marshal.h compiles cleanly with real Android NDK <sys/stat.h> (-Werror)."
 
 QEMU_BUILD="$BUILD_DIR/build-qemu"
 rm -rf "$QEMU_BUILD"
@@ -357,6 +574,14 @@ mkdir -p "$QEMU_BUILD"
     --extra-cflags="-O2 -fPIE -I$SYSROOT/include" \
     --extra-ldflags="-pie -L$SYSROOT/lib"
 
+  echo "==> Checking configured QEMU 9.1.0 features (TCG / 9p / VirtFS / aarch64-softmmu):"
+  if [[ -f config-host.h ]]; then
+    grep -E "CONFIG_TCG|CONFIG_VIRTFS|CONFIG_FSDEV_9P|CONFIG_VIRTIO_9P" config-host.h
+  fi
+  if [[ -f aarch64-softmmu-config-target.h ]]; then
+    grep -E "TARGET_AARCH64|CONFIG_TCG" aarch64-softmmu-config-target.h
+  fi
+
   ninja -j"$JOBS" qemu-system-aarch64 qemu-img
 )
 
@@ -376,17 +601,20 @@ if [[ -f "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" ]]; then
   bzip2 -dc "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" > "$ASSETS_QEMU_DIR/edk2-aarch64-code.fd"
 fi
 
-echo "==> Strict ELF64 AArch64 & Android Dynamic Linker Verification:"
+echo "==> Strict ELF64 AArch64 PIE & Android Dynamic Linker Verification:"
 for out_bin in "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"; do
   test -x "$out_bin"
   file "$out_bin"
   "$NDK_READELF" -h "$out_bin" | grep -E "Class:|Machine:|Type:"
   "$NDK_READELF" -h "$out_bin" | grep -q "ELF64"
   "$NDK_READELF" -h "$out_bin" | grep -q "AArch64"
+  "$NDK_READELF" -h "$out_bin" | grep -q "DYN"
   "$NDK_READELF" -l "$out_bin" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
   echo "--- Dynamic NEEDED dependencies for $(basename "$out_bin") ---"
-  "$NDK_READELF" -d "$out_bin" | grep "NEEDED" || true
-  if "$NDK_READELF" -d "$out_bin" | grep "NEEDED" | grep -qE "libc\.so\.6|libpthread\.so\.0|libglib-2\.0|libpixman"; then
+  NEEDED_DEPS="$("$NDK_READELF" -d "$out_bin" | grep "NEEDED")"
+  echo "$NEEDED_DEPS"
+  echo "$NEEDED_DEPS" | grep -q "libc\.so"
+  if echo "$NEEDED_DEPS" | grep -qE "libc\.so\.6|libpthread\.so\.0|libglib-2\.0|libpixman"; then
     echo "ERROR: Non-Android host shared library dependency detected in $out_bin!" >&2
     exit 1
   fi

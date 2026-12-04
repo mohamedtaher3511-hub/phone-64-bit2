@@ -40,6 +40,9 @@ coreKtx = "1.15.0"
 lifecycleRuntimeKtx = "2.8.7"
 activityCompose = "1.9.3"
 composeBom = "2024.11.00"
+androidxJunit = "1.2.1"
+androidxTestRunner = "1.6.2"
+androidxTestCore = "1.6.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -50,6 +53,9 @@ androidx-ui = { group = "androidx.compose.ui", name = "ui" }
 androidx-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
 androidx-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
 androidx-material3 = { group = "androidx.compose.material3", name = "material3" }
+androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxJunit" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
+androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidxTestCore" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
@@ -81,6 +87,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters.add("arm64-v8a")
@@ -139,6 +146,9 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling-preview)
     implementation(libs.androidx.material3)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.core)
 }
 `,
 
@@ -1041,6 +1051,185 @@ class MainActivity : ComponentActivity() {
 }
 `,
 
+    [`app/src/androidTest/java/${packagePath}/QemuNativeInstrumentationTest.kt`]: `package ${packageName}
+
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import ${packageName}.vm.GuestVmEngine
+import ${packageName}.vm.VmEventListener
+import ${packageName}.vm.VmLaunchConfig
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+@RunWith(AndroidJUnit4::class)
+class QemuNativeInstrumentationTest {
+
+    private fun extractBiosIfPresent(context: android.content.Context): String? {
+        val dest = File(context.filesDir, "edk2-aarch64-code.fd")
+        if (!dest.exists()) {
+            try {
+                context.assets.open("qemu/edk2-aarch64-code.fd").use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                }
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        return if (dest.exists()) dest.absolutePath else null
+    }
+
+    @Test
+    fun verifyNativeQemuBinariesAndQcow2Creation() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val engine = GuestVmEngine(context)
+
+        assertTrue(
+            "libqemu-system-aarch64.so must exist and be executable in nativeLibraryDir",
+            engine.isQemuBinaryInstalled()
+        )
+        assertTrue(
+            "libqemu-img.so must exist and be executable in nativeLibraryDir",
+            File(engine.getNativeQemuImgPath()).canExecute()
+        )
+
+        val testDisk = File(context.cacheDir, "instrumentation-test-disk.qcow2")
+        if (testDisk.exists()) testDisk.delete()
+
+        val (created, msg) = engine.createDiskImage(testDisk.absolutePath, 1)
+        assertTrue("qemu-img failed to create qcow2 disk: \$msg", created)
+        assertTrue("qcow2 file should exist and be non-empty", testDisk.exists() && testDisk.length() > 0)
+        testDisk.delete()
+    }
+
+    @Test
+    fun verifyRealQemuStartStdoutQmpStopAndRestart() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val engine = GuestVmEngine(context)
+
+        val testDisk = File(context.cacheDir, "qemu-lifecycle-test.qcow2")
+        if (testDisk.exists()) testDisk.delete()
+        val (created, msg) = engine.createDiskImage(testDisk.absolutePath, 1)
+        assertTrue("Failed to create test disk via qemu-img: \$msg", created)
+
+        val biosPath = extractBiosIfPresent(context)
+        val capturedOutput = Collections.synchronizedList(mutableListOf<String>())
+        val qmpReadyLatch = CountDownLatch(1)
+
+        val listener = object : VmEventListener {
+            override fun onOutput(line: String, isError: Boolean) {
+                capturedOutput.add(if (isError) "[ERR] \$line" else line)
+            }
+
+            override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {
+                if (running && pid > 0) {
+                    qmpReadyLatch.countDown()
+                }
+            }
+        }
+
+        val config = VmLaunchConfig(
+            name = "DroidForge-Test-ARM64",
+            cpuCores = 2,
+            ramMb = 512,
+            diskPath = testDisk.absolutePath,
+            biosPath = biosPath,
+            enableNetworking = true,
+            useKvmIfAvailable = false
+        )
+
+        try {
+            val pid1 = engine.startVirtualMachine(config, listener)
+            assertTrue("Expected real QEMU pid > 0, got \$pid1", pid1 > 0)
+            assertTrue("QEMU state latch should signal running", qmpReadyLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("nativeIsProcessAlive must report true for live QEMU process", engine.isRunning())
+
+            val qmpSock = File(engine.getQmpSocketPath())
+            val deadline = System.currentTimeMillis() + 5000L
+            while (!qmpSock.exists() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(100)
+            }
+            assertTrue("QMP Unix socket must exist at \${qmpSock.absolutePath}", qmpSock.exists())
+
+            val qmpStatus = engine.sendQmpCommand("query-status")
+            assertTrue(
+                "Expected real QMP JSON response containing return/QMP, got: \$qmpStatus",
+                qmpStatus.contains("QMP") && qmpStatus.contains("\\"return\\"") && !qmpStatus.contains("\\"error\\"")
+            )
+            assertTrue("Captured output should contain real execution/process lines", capturedOutput.isNotEmpty())
+
+            engine.stopVirtualMachine(force = false, listener = listener)
+            assertFalse("QEMU process must no longer be alive after stop", engine.isRunning())
+            assertEquals(-1, engine.currentPid)
+
+            val pid2 = engine.restartVirtualMachine(config, listener)
+            assertTrue("Expected new real QEMU pid > 0 after restart, got \$pid2", pid2 > 0)
+            assertNotEquals("Restarted QEMU must receive a new OS PID", pid1, pid2)
+            assertTrue("Restarted QEMU must be alive", engine.isRunning())
+        } finally {
+            engine.stopVirtualMachine(force = true, listener = listener)
+            testDisk.delete()
+        }
+    }
+
+    @Test
+    fun verifyRealArm64GuestBootUnameMWhenImagesPresent() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val diskFile = File(context.filesDir, "ubuntu-24.04-arm64.qcow2")
+        val kernelFile = File(context.filesDir, "vmlinuz-arm64")
+        val initrdFile = File(context.filesDir, "initrd-arm64")
+
+        assumeTrue(
+            "Skipping full Ubuntu guest boot test: push ubuntu-24.04-arm64.qcow2, vmlinuz-arm64, initrd-arm64 to filesDir first",
+            diskFile.exists() && kernelFile.exists() && initrdFile.exists()
+        )
+
+        val engine = GuestVmEngine(context)
+        val shellPromptLatch = CountDownLatch(1)
+        val unameLatch = CountDownLatch(1)
+
+        val listener = object : VmEventListener {
+            override fun onOutput(line: String, isError: Boolean) {
+                if (line.contains("login:") || line.contains("# ") || line.contains("$ ")) {
+                    shellPromptLatch.countDown()
+                }
+                if (line.trim() == "aarch64") {
+                    unameLatch.countDown()
+                }
+            }
+
+            override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
+        }
+
+        try {
+            val pid = engine.startVirtualMachine(
+                VmLaunchConfig(
+                    diskPath = diskFile.absolutePath,
+                    kernelPath = kernelFile.absolutePath,
+                    initrdPath = initrdFile.absolutePath,
+                    biosPath = extractBiosIfPresent(context)
+                ),
+                listener
+            )
+            assertTrue("Guest boot requires pid > 0", pid > 0)
+            assertTrue("Timed out waiting for UART shell/login prompt", shellPromptLatch.await(180, TimeUnit.SECONDS))
+            assertTrue("Failed to send uname -m over UART stdin", engine.sendSerialCommand("uname -m"))
+            assertTrue("Expected guest uname -m UART output to contain aarch64", unameLatch.await(15, TimeUnit.SECONDS))
+        } finally {
+            engine.stopVirtualMachine(force = true, listener = listener)
+        }
+    }
+}
+`,
+
     'scripts/build-qemu-android.sh': `#!/usr/bin/env bash
 set -Eeuo pipefail
 
@@ -1077,8 +1266,8 @@ resolve_ndk() {
   fi
   for sdk_root in "\${ANDROID_HOME:-}" "\${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
     if [[ -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
-      local found
-      found="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+      local found=""
+      found="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
       if [[ -n "$found" && -d "$found" ]]; then
         echo "$found"
         return 0
@@ -1088,8 +1277,7 @@ resolve_ndk() {
   return 1
 }
 
-ANDROID_NDK_HOME="$(resolve_ndk || true)"
-if [[ -z "$ANDROID_NDK_HOME" || ! -d "$ANDROID_NDK_HOME" ]]; then
+if ! ANDROID_NDK_HOME="$(resolve_ndk)"; then
   echo "ERROR: Android NDK directory could not be located." >&2
   exit 1
 fi
@@ -1209,8 +1397,8 @@ verify_static_aarch64_archive() {
     echo "ERROR: Expected static archive missing: $lib_path" >&2
     exit 1
   fi
-  local first_obj
-  first_obj="$("$NDK_AR" t "$lib_path" | grep '\\.o$' | head -n 1 || true)"
+  local first_obj=""
+  first_obj="$("$NDK_AR" t "$lib_path" | awk '/\\.o$/ { print; exit }')"
   if [[ -z "$first_obj" ]]; then
     echo "ERROR: Static archive $lib_path contains no object files." >&2
     exit 1
@@ -1263,7 +1451,7 @@ if [[ ! -f "$SYSROOT/lib/libpcre2-8.a" ]]; then
 fi
 verify_static_aarch64_archive "$SYSROOT/lib/libpcre2-8.a" "libpcre2-8"
 
-unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH || true
+unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH
 
 if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
   download_and_extract "glib" "https://download.gnome.org/sources/glib/2.80/glib-\${GLIB_VERSION}.tar.xz"
@@ -1293,6 +1481,173 @@ fi
 verify_static_aarch64_archive "$SYSROOT/lib/libslirp.a" "slirp"
 
 download_and_extract "qemu" "$QEMU_URL" "$QEMU_SHA256"
+
+echo "==> Applying & verifying QEMU 9.1.0 Android NDK compatibility patches..."
+python3 - "$SRC_DIR/qemu" <<'PYEOF'
+import os
+import re
+import sys
+
+qemu_src = sys.argv[1]
+
+def replace_exact(rel_path, old, new, already_marker):
+    full_path = os.path.join(qemu_src, rel_path)
+    with open(full_path, "r", encoding="utf-8") as f:
+        txt = f.read()
+    if already_marker in txt:
+        print(f"  [OK] {rel_path} already contains {already_marker}")
+        return
+    if old not in txt:
+        raise RuntimeError(f"Expected patch anchor not found in {rel_path}: {old[:100]!r}")
+    txt = txt.replace(old, new, 1)
+    with open(full_path, "w", encoding="utf-8") as f:
+        f.write(txt)
+    print(f"  [PATCHED] {rel_path}")
+
+replace_exact(
+    "fsdev/9p-marshal.h",
+    "    uint64_t st_atime_sec;\\n    uint64_t st_atime_nsec;\\n    uint64_t st_mtime_sec;\\n    uint64_t st_mtime_nsec;\\n    uint64_t st_ctime_sec;\\n    uint64_t st_ctime_nsec;",
+    "    uint64_t st_atime_sec;\\n    uint64_t v9_st_atime_nsec;\\n    uint64_t st_mtime_sec;\\n    uint64_t v9_st_mtime_nsec;\\n    uint64_t st_ctime_sec;\\n    uint64_t v9_st_ctime_nsec;",
+    "v9_st_atime_nsec",
+)
+
+replace_exact(
+    "fsdev/9p-iov-marshal.c",
+    "                                      statp->st_blocks, statp->st_atime_sec,\\n                                      statp->st_atime_nsec,\\n                                      statp->st_mtime_sec,\\n                                      statp->st_mtime_nsec,\\n                                      statp->st_ctime_sec,\\n                                      statp->st_ctime_nsec,",
+    "                                      statp->st_blocks, statp->st_atime_sec,\\n                                      statp->v9_st_atime_nsec,\\n                                      statp->st_mtime_sec,\\n                                      statp->v9_st_mtime_nsec,\\n                                      statp->st_ctime_sec,\\n                                      statp->v9_st_ctime_nsec,",
+    "statp->v9_st_atime_nsec",
+)
+
+replace_exact(
+    "hw/9pfs/9p.c",
+    "#ifdef CONFIG_DARWIN\\n    v9lstat->st_atime_nsec = stbuf->st_atimespec.tv_nsec;\\n    v9lstat->st_mtime_nsec = stbuf->st_mtimespec.tv_nsec;\\n    v9lstat->st_ctime_nsec = stbuf->st_ctimespec.tv_nsec;\\n#else\\n    v9lstat->st_atime_nsec = stbuf->st_atim.tv_nsec;\\n    v9lstat->st_mtime_nsec = stbuf->st_mtim.tv_nsec;\\n    v9lstat->st_ctime_nsec = stbuf->st_ctim.tv_nsec;\\n#endif",
+    "#ifdef CONFIG_DARWIN\\n    v9lstat->v9_st_atime_nsec = stbuf->st_atimespec.tv_nsec;\\n    v9lstat->v9_st_mtime_nsec = stbuf->st_mtimespec.tv_nsec;\\n    v9lstat->v9_st_ctime_nsec = stbuf->st_ctimespec.tv_nsec;\\n#else\\n    v9lstat->v9_st_atime_nsec = stbuf->st_atim.tv_nsec;\\n    v9lstat->v9_st_mtime_nsec = stbuf->st_mtim.tv_nsec;\\n    v9lstat->v9_st_ctime_nsec = stbuf->st_ctim.tv_nsec;\\n#endif",
+    "v9lstat->v9_st_atime_nsec",
+)
+
+replace_exact(
+    "backends/hostmem-shm.c",
+    "#include \\"qemu/osdep.h\\"\\n#include \\"sysemu/hostmem.h\\"\\n#include \\"qapi/error.h\\"",
+    "#include \\"qemu/osdep.h\\"\\n#include \\"sysemu/hostmem.h\\"\\n#include \\"qapi/error.h\\"\\n#ifdef __ANDROID__\\n#include <sys/syscall.h>\\n#include <linux/memfd.h>\\n#endif",
+    "linux/memfd.h",
+)
+
+replace_exact(
+    "backends/hostmem-shm.c",
+    """    fd = shm_open(shm_name->str, oflag, mode);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create POSIX shared memory");
+        return false;
+    }
+
+    /*
+     * We have the file descriptor, so we no longer need to expose the
+     * POSIX shared memory object. However it will remain allocated as long as
+     * there are file descriptors pointing to it.
+     */
+    shm_unlink(shm_name->str);""",
+    """#ifdef __ANDROID__
+    (void)oflag;
+    (void)mode;
+    fd = (int)syscall(__NR_memfd_create, shm_name->str + 1, MFD_CLOEXEC);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create Android memfd shared memory");
+        return false;
+    }
+#else
+    fd = shm_open(shm_name->str, oflag, mode);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create POSIX shared memory");
+        return false;
+    }
+
+    /*
+     * We have the file descriptor, so we no longer need to expose the
+     * POSIX shared memory object. However it will remain allocated as long as
+     * there are file descriptors pointing to it.
+     */
+    shm_unlink(shm_name->str);
+#endif""",
+    "__NR_memfd_create",
+)
+
+replace_exact(
+    "system/vl.c",
+    "#define MAX_VIRTIO_CONSOLES 1",
+    """#ifdef __ANDROID__
+#include <dlfcn.h>
+#ifndef M_BIONIC_SET_HEAP_TAGGING_LEVEL
+#define M_BIONIC_SET_HEAP_TAGGING_LEVEL (-204)
+#endif
+static void android_disable_tags(void)
+{
+    void *lib_handle = dlopen("libc.so", RTLD_LAZY);
+    if (!lib_handle) {
+        return;
+    }
+    if (android_get_device_api_level() >= 31) {
+        int (*mallopt_func)(int, int) = dlsym(lib_handle, "mallopt");
+        if (mallopt_func) {
+            mallopt_func(M_BIONIC_SET_HEAP_TAGGING_LEVEL, 0);
+        }
+    } else {
+        bool (*android_mallopt)(int, void *, size_t) = dlsym(lib_handle, "android_mallopt");
+        if (android_mallopt) {
+            int level = 0;
+            android_mallopt(8, &level, sizeof(level));
+        }
+    }
+    dlclose(lib_handle);
+}
+#else
+static inline void android_disable_tags(void) {}
+#endif
+
+#define MAX_VIRTIO_CONSOLES 1""",
+    "android_disable_tags",
+)
+
+replace_exact(
+    "system/vl.c",
+    "    FILE *vmstate_dump_file = NULL;\\n\\n    qemu_add_opts(&qemu_drive_opts);",
+    "    FILE *vmstate_dump_file = NULL;\\n\\n    android_disable_tags();\\n\\n    qemu_add_opts(&qemu_drive_opts);",
+    "android_disable_tags();",
+)
+
+for sub in ("fsdev", "hw/9pfs"):
+    subdir = os.path.join(qemu_src, sub)
+    for fname in sorted(os.listdir(subdir)):
+        if not fname.endswith((".c", ".h")):
+            continue
+        fpath = os.path.join(subdir, fname)
+        content = open(fpath, "r", encoding="utf-8").read()
+        hits = re.findall(r"\\b(st_atime_nsec|st_mtime_nsec|st_ctime_nsec)\\b", content)
+        if hits:
+            raise RuntimeError(f"Unpatched conflicting identifier(s) {hits} found in {sub}/{fname}")
+
+print("Verified: 0 conflicting st_{a,m,c}time_nsec occurrences remain in fsdev/ or hw/9pfs/.")
+PYEOF
+
+VERIFY_9P_DIR="$BUILD_DIR/verify-9p"
+mkdir -p "$VERIFY_9P_DIR"
+sed 's|#include "p9array.h"|#define P9ARRAY_DECLARE_TYPE(T) typedef struct { T *data; } T##Array|' \\
+  "$SRC_DIR/qemu/fsdev/9p-marshal.h" > "$VERIFY_9P_DIR/9p-marshal-check.h"
+cat > "$VERIFY_9P_DIR/check_9p_bionic.c" <<'EOF'
+#include <stdint.h>
+#include <sys/stat.h>
+#include "9p-marshal-check.h"
+
+void verify_v9fs_stat_dotl_with_bionic_macros(const struct stat *stbuf, V9fsStatDotl *v9) {
+    v9->v9_st_atime_nsec = (uint64_t)stbuf->st_atime_nsec;
+    v9->v9_st_mtime_nsec = (uint64_t)stbuf->st_mtime_nsec;
+    v9->v9_st_ctime_nsec = (uint64_t)stbuf->st_ctime_nsec;
+}
+EOF
+"$TARGET_CC" -Wall -Wextra -Werror -fsyntax-only -I"$VERIFY_9P_DIR" "$VERIFY_9P_DIR/check_9p_bionic.c"
+
 QEMU_BUILD="$BUILD_DIR/build-qemu"
 rm -rf "$QEMU_BUILD"
 mkdir -p "$QEMU_BUILD"
@@ -1313,6 +1668,14 @@ mkdir -p "$QEMU_BUILD"
     --disable-kvm --disable-sdl --disable-gtk --disable-dbus-display --disable-curses --disable-brlapi --disable-guest-agent --disable-vhost-user --disable-docs --disable-werror \\
     --extra-cflags="-O2 -fPIE -I$SYSROOT/include" \\
     --extra-ldflags="-pie -L$SYSROOT/lib"
+
+  if [[ -f config-host.h ]]; then
+    grep -E "CONFIG_TCG|CONFIG_VIRTFS|CONFIG_FSDEV_9P|CONFIG_VIRTIO_9P" config-host.h
+  fi
+  if [[ -f aarch64-softmmu-config-target.h ]]; then
+    grep -E "TARGET_AARCH64|CONFIG_TCG" aarch64-softmmu-config-target.h
+  fi
+
   ninja -j"$JOBS" qemu-system-aarch64 qemu-img
 )
 
@@ -1330,8 +1693,15 @@ for out_bin in "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-im
   file "$out_bin"
   "$NDK_READELF" -h "$out_bin" | grep -q "ELF64"
   "$NDK_READELF" -h "$out_bin" | grep -q "AArch64"
+  "$NDK_READELF" -h "$out_bin" | grep -q "DYN"
   "$NDK_READELF" -l "$out_bin" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
-  "$NDK_READELF" -d "$out_bin" | grep "NEEDED" || true
+  NEEDED_DEPS="$("$NDK_READELF" -d "$out_bin" | grep "NEEDED")"
+  echo "$NEEDED_DEPS"
+  echo "$NEEDED_DEPS" | grep -q "libc\\.so"
+  if echo "$NEEDED_DEPS" | grep -qE "libc\\.so\\.6|libpthread\\.so\\.0|libglib-2\\.0|libpixman"; then
+    echo "ERROR: Non-Android host shared library dependency detected in $out_bin!" >&2
+    exit 1
+  fi
   sha256sum "$out_bin"
 done
 `,
@@ -1380,8 +1750,9 @@ jobs:
           SDK_DIR="\${ANDROID_HOME:-\${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
           if [ ! -d "$NDK_DIR" ]; then
-            NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+            NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           fi
+          test -n "$NDK_DIR"
           test -d "$NDK_DIR"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
@@ -1402,38 +1773,49 @@ jobs:
             test -f "app/src/main/jniLibs/arm64-v8a/$bin"
             test -x "app/src/main/jniLibs/arm64-v8a/$bin"
           done
+          test -f "app/src/main/assets/qemu/edk2-aarch64-code.fd"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android APK with embedded QEMU 9.1.0
+      - name: Build Android APK & Instrumentation Test APK with embedded QEMU 9.1.0
         shell: bash
         run: |
           set -Eeuo pipefail
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
-          ./gradlew assembleDebug -PREQUIRE_QEMU_BINARY=ON 2>&1 | tee gradle-build.log
+          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON 2>&1 | tee gradle-build.log
 
-      - name: Verify APK contents & ELF architecture
+      - name: Verify APK contents, PIE/ELF64 architecture, linker64, and checksums
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p output_apks apk-verify-tmp
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          TEST_APK_PATH="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
           test -f "$APK_PATH"
+          test -f "$TEST_APK_PATH"
           unzip -l "$APK_PATH" | tee apk-contents.txt
           grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" apk-contents.txt
           grep -q "lib/arm64-v8a/libqemu_native_bridge.so" apk-contents.txt
           grep -q "lib/arm64-v8a/libqemu-img.so" apk-contents.txt
+          grep -q "assets/qemu/edk2-aarch64-code.fd" apk-contents.txt
           unzip -oq "$APK_PATH" "lib/arm64-v8a/*.so" -d apk-verify-tmp
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           for so in apk-verify-tmp/lib/arm64-v8a/*.so; do
             file "$so"
+            "$READELF" -h "$so" | grep -q "ELF64"
             "$READELF" -h "$so" | grep -q "AArch64"
+            "$READELF" -h "$so" | grep -q "DYN"
+            "$READELF" -d "$so" | grep "NEEDED"
             sha256sum "$so"
           done | tee apk-elf-verification.txt
+          for exec_so in apk-verify-tmp/lib/arm64-v8a/libqemu-system-aarch64.so apk-verify-tmp/lib/arm64-v8a/libqemu-img.so; do
+            "$READELF" -l "$exec_so" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
+          done | tee -a apk-elf-verification.txt
           cp "$APK_PATH" output_apks/Virtual-Phone-ARM64.apk
-          sha256sum output_apks/Virtual-Phone-ARM64.apk | tee apk-metadata.txt
+          cp "$TEST_APK_PATH" output_apks/Virtual-Phone-ARM64-androidTest.apk
+          sha256sum output_apks/Virtual-Phone-ARM64.apk output_apks/Virtual-Phone-ARM64-androidTest.apk | tee apk-metadata.txt
 
       - name: Upload Diagnostic Logs
         if: always()
@@ -1448,6 +1830,7 @@ jobs:
             apk-elf-verification.txt
             apk-metadata.txt
             .qemu-build-arm64/build-glib/meson-logs/meson-log.txt
+            .qemu-build-arm64/build-qemu/config.log
 
       - name: Upload Verified ARM64 APK Artifact
         if: success()
@@ -1455,7 +1838,9 @@ jobs:
         with:
           name: Virtual-Smartphone-ARM64-QEMU9.1
           if-no-files-found: error
-          path: output_apks/Virtual-Phone-ARM64.apk
+          path: |
+            output_apks/Virtual-Phone-ARM64.apk
+            output_apks/Virtual-Phone-ARM64-androidTest.apk
 `,
 
     'README.md': `# DroidForge Pro — Native QEMU 9.1 ARM64 Virtual Smartphone

@@ -42,12 +42,10 @@ jobs:
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
           if [ ! -d "$NDK_DIR" ]; then
-            NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+            NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           fi
-          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            echo "ERROR: Android NDK directory not found under $SDK_DIR/ndk" >&2
-            exit 1
-          fi
+          test -n "$NDK_DIR"
+          test -d "$NDK_DIR"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
@@ -57,7 +55,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .qemu-build-arm64/sysroot
-          key: qemu-9.1.0-arm64-sysroot-v2-${{ hashFiles('scripts/build-qemu-android.sh') }}
+          key: qemu-9.1.0-arm64-sysroot-v3-${{ hashFiles('scripts/build-qemu-android.sh') }}
 
       - name: Cross-compile official QEMU 9.1.0 for Android arm64-v8a
         shell: bash
@@ -80,27 +78,30 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android APK with embedded QEMU 9.1.0
+      - name: Build Android APK & Instrumentation Test APK with embedded QEMU 9.1.0
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "$GITHUB_WORKSPACE/android"
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
-          ./gradlew assembleDebug -PREQUIRE_QEMU_BINARY=ON 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
+          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
 
-      - name: Verify APK contents, native libraries, and checksums
+      - name: Verify APK contents, PIE/ELF64 architecture, linker64, and checksums
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p "$GITHUB_WORKSPACE/output_apks" "$GITHUB_WORKSPACE/apk-verify-tmp"
           APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
+          TEST_APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
           test -f "$APK_PATH"
+          test -f "$TEST_APK_PATH"
 
           unzip -l "$APK_PATH" | tee "$GITHUB_WORKSPACE/apk-contents.txt"
           grep -q "lib/arm64-v8a/libqemu_native_bridge.so" "$GITHUB_WORKSPACE/apk-contents.txt"
           grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" "$GITHUB_WORKSPACE/apk-contents.txt"
           grep -q "lib/arm64-v8a/libqemu-img.so" "$GITHUB_WORKSPACE/apk-contents.txt"
+          grep -q "assets/qemu/edk2-aarch64-code.fd" "$GITHUB_WORKSPACE/apk-contents.txt"
 
           unzip -oq "$APK_PATH" "lib/arm64-v8a/*.so" -d "$GITHUB_WORKSPACE/apk-verify-tmp"
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -109,16 +110,26 @@ jobs:
             for so in "$GITHUB_WORKSPACE/apk-verify-tmp/lib/arm64-v8a/"*.so; do
               file "$so"
               "$READELF" -h "$so" | grep -E "Class:|Machine:|Type:"
+              "$READELF" -h "$so" | grep -q "ELF64"
               "$READELF" -h "$so" | grep -q "AArch64"
-              "$READELF" -d "$so" | grep "NEEDED" || true
+              "$READELF" -h "$so" | grep -q "DYN"
+              "$READELF" -d "$so" | grep "NEEDED"
               sha256sum "$so"
+            done
+            for exec_so in \
+              "$GITHUB_WORKSPACE/apk-verify-tmp/lib/arm64-v8a/libqemu-system-aarch64.so" \
+              "$GITHUB_WORKSPACE/apk-verify-tmp/lib/arm64-v8a/libqemu-img.so"; do
+              echo "--- PT_INTERP check for $(basename "$exec_so") ---"
+              "$READELF" -l "$exec_so" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
             done
           } | tee "$GITHUB_WORKSPACE/apk-elf-verification.txt"
 
           OUT_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM64.apk"
+          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM64-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
-          ls -lh "$OUT_APK" | tee "$GITHUB_WORKSPACE/apk-metadata.txt"
-          sha256sum "$OUT_APK" | tee -a "$GITHUB_WORKSPACE/apk-metadata.txt"
+          cp "$TEST_APK_PATH" "$OUT_TEST_APK"
+          ls -lh "$OUT_APK" "$OUT_TEST_APK" | tee "$GITHUB_WORKSPACE/apk-metadata.txt"
+          sha256sum "$OUT_APK" "$OUT_TEST_APK" | tee -a "$GITHUB_WORKSPACE/apk-metadata.txt"
 
       - name: Collect Meson & QEMU diagnostic logs
         if: always()
@@ -126,11 +137,16 @@ jobs:
         run: |
           set -Eeuo pipefail
           mkdir -p "$GITHUB_WORKSPACE/diagnostics"
-          cp "$GITHUB_WORKSPACE/qemu-build-verification.txt" "$GITHUB_WORKSPACE/diagnostics/" 2>/dev/null || true
-          cp "$GITHUB_WORKSPACE/gradle-build.log" "$GITHUB_WORKSPACE/diagnostics/" 2>/dev/null || true
-          cp "$GITHUB_WORKSPACE/apk-contents.txt" "$GITHUB_WORKSPACE/diagnostics/" 2>/dev/null || true
-          cp "$GITHUB_WORKSPACE/apk-elf-verification.txt" "$GITHUB_WORKSPACE/diagnostics/" 2>/dev/null || true
-          cp "$GITHUB_WORKSPACE/apk-metadata.txt" "$GITHUB_WORKSPACE/diagnostics/" 2>/dev/null || true
+          for diag in \
+            "$GITHUB_WORKSPACE/qemu-build-verification.txt" \
+            "$GITHUB_WORKSPACE/gradle-build.log" \
+            "$GITHUB_WORKSPACE/apk-contents.txt" \
+            "$GITHUB_WORKSPACE/apk-elf-verification.txt" \
+            "$GITHUB_WORKSPACE/apk-metadata.txt"; do
+            if [ -f "$diag" ]; then
+              cp "$diag" "$GITHUB_WORKSPACE/diagnostics/"
+            fi
+          done
           for log in "$GITHUB_WORKSPACE"/.qemu-build-arm64/build-*/meson-logs/meson-log.txt; do
             if [ -f "$log" ]; then
               dir_tag="$(basename "$(dirname "$(dirname "$log")")")"
@@ -155,4 +171,7 @@ jobs:
         with:
           name: Virtual-Smartphone-ARM64-QEMU9.1
           if-no-files-found: error
-          path: output_apks/Virtual-Phone-ARM64.apk
+          path: |
+            output_apks/Virtual-Phone-ARM64.apk
+            output_apks/Virtual-Phone-ARM64-androidTest.apk
+
