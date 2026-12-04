@@ -67,12 +67,16 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeFileExistsExecutable(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+extern char** environ;
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStartQemu(
         JNIEnv* env,
         jobject /* this */,
         jstring qemuPath,
-        jobjectArray argsArray) {
+        jobjectArray argsArray,
+        jstring tmpDir,
+        jstring homeDir) {
     if (!qemuPath) {
         ALOGE("nativeStartQemu: qemuPath is null");
         return -1;
@@ -82,6 +86,24 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStartQemu(
     if (!rawPath) return -1;
     std::string exePath(rawPath);
     env->ReleaseStringUTFChars(qemuPath, rawPath);
+
+    std::string tmpDirStr;
+    if (tmpDir != nullptr) {
+        const char* rawTmp = env->GetStringUTFChars(tmpDir, nullptr);
+        if (rawTmp) {
+            tmpDirStr.assign(rawTmp);
+            env->ReleaseStringUTFChars(tmpDir, rawTmp);
+        }
+    }
+
+    std::string homeDirStr;
+    if (homeDir != nullptr) {
+        const char* rawHome = env->GetStringUTFChars(homeDir, nullptr);
+        if (rawHome) {
+            homeDirStr.assign(rawHome);
+            env->ReleaseStringUTFChars(homeDir, rawHome);
+        }
+    }
 
     if (access(exePath.c_str(), F_OK) != 0) {
         ALOGE("QEMU binary not found at: %s (errno=%d: %s)", exePath.c_str(), errno, strerror(errno));
@@ -110,6 +132,18 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStartQemu(
             }
         }
     }
+
+    std::vector<std::string> envStorage;
+    if (environ != nullptr) {
+        for (char** ep = environ; *ep != nullptr; ++ep) {
+            std::string entry(*ep);
+            if (!tmpDirStr.empty() && entry.rfind("TMPDIR=", 0) == 0) continue;
+            if (!homeDirStr.empty() && entry.rfind("HOME=", 0) == 0) continue;
+            envStorage.push_back(std::move(entry));
+        }
+    }
+    if (!tmpDirStr.empty()) envStorage.push_back("TMPDIR=" + tmpDirStr);
+    if (!homeDirStr.empty()) envStorage.push_back("HOME=" + homeDirStr);
 
     std::lock_guard<std::mutex> lock(g_proc_mutex);
     if (g_qemu_pid > 0) {
@@ -142,6 +176,13 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStartQemu(
     }
     argv.push_back(nullptr);
 
+    std::vector<char*> envp;
+    envp.reserve(envStorage.size() + 1);
+    for (auto& e : envStorage) {
+        envp.push_back(const_cast<char*>(e.c_str()));
+    }
+    envp.push_back(nullptr);
+
     ALOGI("Spawning QEMU binary: %s with %zu args", exePath.c_str(), argStorage.size() - 1);
 
     pid_t pid = fork();
@@ -165,8 +206,10 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStartQemu(
         close(stderrPipe[0]);
         close(stderrPipe[1]);
 
-        execv(exePath.c_str(), argv.data());
-        ALOGE("execv(%s) failed: errno=%d (%s)", exePath.c_str(), errno, strerror(errno));
+        execve(exePath.c_str(), argv.data(), envp.data());
+        int err = errno;
+        dprintf(STDERR_FILENO, "execve(%s) failed: errno=%d (%s)\n", exePath.c_str(), err, strerror(err));
+        ALOGE("execve(%s) failed: errno=%d (%s)", exePath.c_str(), err, strerror(err));
         _exit(127);
     }
 

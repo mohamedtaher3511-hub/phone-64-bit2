@@ -10,6 +10,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class VmLaunchConfig(
@@ -26,6 +27,12 @@ data class VmLaunchConfig(
     val useKvmIfAvailable: Boolean = false
 )
 
+sealed class QemuBinaryStatus {
+    data object Checking : QemuBinaryStatus()
+    data class Ready(val path: String, val versionBanner: String) : QemuBinaryStatus()
+    data class Failed(val path: String, val reason: String) : QemuBinaryStatus()
+}
+
 interface VmEventListener {
     fun onOutput(line: String, isError: Boolean)
     fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
@@ -35,6 +42,7 @@ class GuestVmEngine(private val context: Context) {
     companion object {
         private const val TAG = "GuestVmEngine"
         private const val MAX_ARM32_HOST_RAM_MB = 768
+        private const val PROMPT_FLUSH_IDLE_MS = 180L
 
         init {
             System.loadLibrary("qemu_native_bridge")
@@ -42,7 +50,7 @@ class GuestVmEngine(private val context: Context) {
     }
 
     private external fun nativeFileExistsExecutable(path: String): Boolean
-    private external fun nativeStartQemu(qemuPath: String, args: Array<String>): Int
+    private external fun nativeStartQemu(qemuPath: String, args: Array<String>, tmpDir: String, homeDir: String): Int
     private external fun nativeIsProcessAlive(pid: Int): Boolean
     private external fun nativeGetLastExitCode(): Int
     private external fun nativeReadOutput(readStderr: Boolean): ByteArray?
@@ -51,6 +59,7 @@ class GuestVmEngine(private val context: Context) {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
+    private val diskManager = DiskImageManager(context)
 
     @Volatile
     var currentPid: Int = -1
@@ -78,15 +87,55 @@ class GuestVmEngine(private val context: Context) {
         return nativeFileExistsExecutable(getNativeQemuBinaryPath())
     }
 
+    /**
+     * Executes the packaged QEMU binary with `--version` on the device CPU/linker
+     * so "READY" is only reported after genuine native execution succeeds.
+     */
+    fun probeQemuBinary(): QemuBinaryStatus {
+        val qemuBin = getNativeQemuBinaryPath()
+        if (!nativeFileExistsExecutable(qemuBin)) {
+            return QemuBinaryStatus.Failed(qemuBin, "Executable not found or missing +x in nativeLibraryDir")
+        }
+
+        return try {
+            val pb = ProcessBuilder(qemuBin, "--version")
+                .redirectErrorStream(true)
+            pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
+            pb.environment()["HOME"] = context.filesDir.absolutePath
+
+            val proc = pb.start()
+            val finished = proc.waitFor(5, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return QemuBinaryStatus.Failed(qemuBin, "Timed out executing --version on ${getRuntimeAbi()}")
+            }
+            val output = proc.inputStream.bufferedReader().readText().trim()
+            val exitCode = proc.exitValue()
+            if (exitCode == 0 && output.contains("QEMU")) {
+                val firstLine = output.lineSequence().firstOrNull { it.isNotBlank() } ?: output
+                QemuBinaryStatus.Ready(qemuBin, firstLine)
+            } else {
+                QemuBinaryStatus.Failed(
+                    qemuBin,
+                    "exit=$exitCode (${output.ifBlank { "no output" }})"
+                )
+            }
+        } catch (t: Throwable) {
+            QemuBinaryStatus.Failed(qemuBin, t.message ?: t::class.java.simpleName)
+        }
+    }
+
     fun createDiskImage(outputPath: String, sizeGb: Int): Pair<Boolean, String> {
         val qemuImg = getNativeQemuImgPath()
         if (!nativeFileExistsExecutable(qemuImg)) {
             return false to "libqemu-img.so not found or not executable at $qemuImg"
         }
         return try {
-            val proc = ProcessBuilder(qemuImg, "create", "-f", "qcow2", outputPath, "${sizeGb}G")
+            val pb = ProcessBuilder(qemuImg, "create", "-f", "qcow2", outputPath, "${sizeGb}G")
                 .redirectErrorStream(true)
-                .start()
+            pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
+            pb.environment()["HOME"] = context.filesDir.absolutePath
+            val proc = pb.start()
             val out = proc.inputStream.bufferedReader().readText()
             val code = proc.waitFor()
             (code == 0) to out.ifBlank { "qemu-img exited with code $code" }
@@ -123,6 +172,7 @@ class GuestVmEngine(private val context: Context) {
         args += listOf("-smp", effectiveCores.toString())
         args += listOf("-m", "${effectiveRamMb}M")
         args += listOf("-nographic")
+        args += listOf("-monitor", "none")
         args += listOf("-serial", "stdio")
         args += listOf("-qmp", "unix:${getQmpSocketPath()},server=on,wait=off")
 
@@ -163,11 +213,36 @@ class GuestVmEngine(private val context: Context) {
             return -2
         }
 
+        if (config.diskPath.isBlank()) {
+            listener.onOutput("ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' first.", true)
+            listener.onStateChanged(false, -1, -10)
+            return -10
+        }
+
         val diskFile = File(config.diskPath)
-        if (!diskFile.exists()) {
+        if (!diskFile.exists() || !diskFile.isFile) {
             listener.onOutput("ERROR: Guest disk image not found at ${config.diskPath}", true)
             listener.onStateChanged(false, -1, -10)
             return -10
+        }
+        if (!diskFile.canRead() || diskFile.length() <= 0L) {
+            listener.onOutput("ERROR: Guest disk image cannot be read or is empty at ${config.diskPath}", true)
+            listener.onStateChanged(false, -1, -11)
+            return -11
+        }
+        if (config.diskFormat.equals("qcow2", ignoreCase = true)) {
+            val validation = diskManager.validateQcow2File(diskFile)
+            if (!validation.valid) {
+                listener.onOutput("ERROR: Invalid QCOW2 disk image (${diskFile.name}): ${validation.errorMessage}", true)
+                listener.onStateChanged(false, -1, -11)
+                return -11
+            }
+        }
+
+        val hasBios = !config.biosPath.isNullOrBlank() && File(config.biosPath).exists()
+        val hasKernel = !config.kernelPath.isNullOrBlank() && File(config.kernelPath).exists()
+        if (!hasBios && !hasKernel) {
+            listener.onOutput("WARN: Neither edk2-aarch64-code.fd BIOS nor -kernel found; UART may stay silent if disk relies on external firmware.", false)
         }
 
         val qmpSocket = File(getQmpSocketPath())
@@ -185,7 +260,12 @@ class GuestVmEngine(private val context: Context) {
         Log.i(TAG, "Starting $qemuBin ${args.joinToString(" ")}")
         listener.onOutput("Exec: $qemuBin ${args.joinToString(" ")}", false)
 
-        val pid = nativeStartQemu(qemuBin, args)
+        val pid = nativeStartQemu(
+            qemuBin,
+            args,
+            context.cacheDir.absolutePath,
+            context.filesDir.absolutePath
+        )
         if (pid <= 0) {
             listener.onOutput("ERROR: nativeStartQemu failed with code $pid", true)
             listener.onStateChanged(false, -1, pid)
@@ -197,6 +277,13 @@ class GuestVmEngine(private val context: Context) {
             listener.onStateChanged(true, pid, null)
             startProcessMonitor(pid, listener)
         } else {
+            // Drain any immediate execve/QEMU stderr before reporting exit
+            val errOut = StringBuilder()
+            val outRem = StringBuilder()
+            drainStreams(listener, outRem, errOut)
+            if (outRem.isNotEmpty()) listener.onOutput(outRem.toString(), false)
+            if (errOut.isNotEmpty()) listener.onOutput(errOut.toString(), true)
+
             val exitCode = nativeGetLastExitCode()
             currentPid = -1
             listener.onOutput("ERROR: QEMU exited immediately with code $exitCode", true)
@@ -206,33 +293,81 @@ class GuestVmEngine(private val context: Context) {
         return pid
     }
 
-    private fun drainPipes(listener: VmEventListener) {
+    private fun consumeTextChunk(
+        chunk: String,
+        partialBuffer: StringBuilder,
+        isError: Boolean,
+        listener: VmEventListener
+    ) {
+        for (ch in chunk) {
+            if (ch == '\r') continue
+            if (ch == '\n') {
+                if (partialBuffer.isNotEmpty()) {
+                    listener.onOutput(partialBuffer.toString(), isError)
+                    partialBuffer.setLength(0)
+                }
+            } else {
+                partialBuffer.append(ch)
+            }
+        }
+    }
+
+    private fun drainStreams(
+        listener: VmEventListener,
+        stdoutPartial: StringBuilder,
+        stderrPartial: StringBuilder
+    ): Boolean {
+        var receivedData = false
+
         val outBytes = nativeReadOutput(false)
         if (outBytes != null && outBytes.isNotEmpty()) {
-            outBytes.toString(Charsets.UTF_8)
-                .lineSequence()
-                .filter { it.isNotEmpty() }
-                .forEach { listener.onOutput(it, false) }
+            receivedData = true
+            consumeTextChunk(outBytes.toString(Charsets.UTF_8), stdoutPartial, false, listener)
         }
 
         val errBytes = nativeReadOutput(true)
         if (errBytes != null && errBytes.isNotEmpty()) {
-            errBytes.toString(Charsets.UTF_8)
-                .lineSequence()
-                .filter { it.isNotEmpty() }
-                .forEach { listener.onOutput(it, true) }
+            receivedData = true
+            consumeTextChunk(errBytes.toString(Charsets.UTF_8), stderrPartial, true, listener)
         }
+
+        return receivedData
     }
 
     private fun startProcessMonitor(pid: Int, listener: VmEventListener) {
         monitoring.set(true)
         ioExecutor.execute {
+            val stdoutPartial = StringBuilder()
+            val stderrPartial = StringBuilder()
+            var lastRxTimeMs = System.currentTimeMillis()
+
             try {
                 while (monitoring.get()) {
-                    drainPipes(listener)
+                    val gotData = drainStreams(listener, stdoutPartial, stderrPartial)
+                    val now = System.currentTimeMillis()
+                    if (gotData) {
+                        lastRxTimeMs = now
+                    } else if (now - lastRxTimeMs >= PROMPT_FLUSH_IDLE_MS) {
+                        if (stdoutPartial.isNotEmpty()) {
+                            listener.onOutput(stdoutPartial.toString(), false)
+                            stdoutPartial.setLength(0)
+                        }
+                        if (stderrPartial.isNotEmpty()) {
+                            listener.onOutput(stderrPartial.toString(), true)
+                            stderrPartial.setLength(0)
+                        }
+                    }
 
                     if (!nativeIsProcessAlive(pid)) {
-                        drainPipes(listener)
+                        drainStreams(listener, stdoutPartial, stderrPartial)
+                        if (stdoutPartial.isNotEmpty()) {
+                            listener.onOutput(stdoutPartial.toString(), false)
+                            stdoutPartial.setLength(0)
+                        }
+                        if (stderrPartial.isNotEmpty()) {
+                            listener.onOutput(stderrPartial.toString(), true)
+                            stderrPartial.setLength(0)
+                        }
                         val exitCode = nativeGetLastExitCode()
                         currentPid = -1
                         monitoring.set(false)
@@ -260,9 +395,12 @@ class GuestVmEngine(private val context: Context) {
     }
 
     fun sendQmpCommand(executeCommand: String): String {
+        if (!isRunning()) {
+            return "{\"error\":\"QEMU process is not running\"}"
+        }
         val sockPath = getQmpSocketPath()
         if (!File(sockPath).exists()) {
-            return "{\"error\":\"QMP socket not created\"}"
+            return "{\"error\":\"QMP socket not created at $sockPath\"}"
         }
         return try {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->

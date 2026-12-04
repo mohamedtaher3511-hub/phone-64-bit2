@@ -263,12 +263,16 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeFileExistsExecuta
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+extern char** environ;
+
 extern "C" JNIEXPORT jint JNICALL
 Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStartQemu(
         JNIEnv* env,
         jobject /* this */,
         jstring qemuPath,
-        jobjectArray argsArray) {
+        jobjectArray argsArray,
+        jstring tmpDir,
+        jstring homeDir) {
     if (!qemuPath) {
         ALOGE("nativeStartQemu: qemuPath is null");
         return -1;
@@ -278,6 +282,24 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStartQemu(
     if (!rawPath) return -1;
     std::string exePath(rawPath);
     env->ReleaseStringUTFChars(qemuPath, rawPath);
+
+    std::string tmpDirStr;
+    if (tmpDir != nullptr) {
+        const char* rawTmp = env->GetStringUTFChars(tmpDir, nullptr);
+        if (rawTmp) {
+            tmpDirStr.assign(rawTmp);
+            env->ReleaseStringUTFChars(tmpDir, rawTmp);
+        }
+    }
+
+    std::string homeDirStr;
+    if (homeDir != nullptr) {
+        const char* rawHome = env->GetStringUTFChars(homeDir, nullptr);
+        if (rawHome) {
+            homeDirStr.assign(rawHome);
+            env->ReleaseStringUTFChars(homeDir, rawHome);
+        }
+    }
 
     if (access(exePath.c_str(), F_OK) != 0) {
         ALOGE("QEMU binary not found at: %s (errno=%d: %s)", exePath.c_str(), errno, strerror(errno));
@@ -306,6 +328,18 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStartQemu(
             }
         }
     }
+
+    std::vector<std::string> envStorage;
+    if (environ != nullptr) {
+        for (char** ep = environ; *ep != nullptr; ++ep) {
+            std::string entry(*ep);
+            if (!tmpDirStr.empty() && entry.rfind("TMPDIR=", 0) == 0) continue;
+            if (!homeDirStr.empty() && entry.rfind("HOME=", 0) == 0) continue;
+            envStorage.push_back(std::move(entry));
+        }
+    }
+    if (!tmpDirStr.empty()) envStorage.push_back("TMPDIR=" + tmpDirStr);
+    if (!homeDirStr.empty()) envStorage.push_back("HOME=" + homeDirStr);
 
     std::lock_guard<std::mutex> lock(g_proc_mutex);
     if (g_qemu_pid > 0) {
@@ -338,6 +372,13 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStartQemu(
     }
     argv.push_back(nullptr);
 
+    std::vector<char*> envp;
+    envp.reserve(envStorage.size() + 1);
+    for (auto& e : envStorage) {
+        envp.push_back(const_cast<char*>(e.c_str()));
+    }
+    envp.push_back(nullptr);
+
     ALOGI("Spawning QEMU binary: %s with %zu args", exePath.c_str(), argStorage.size() - 1);
 
     pid_t pid = fork();
@@ -361,8 +402,10 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStartQemu(
         close(stderrPipe[0]);
         close(stderrPipe[1]);
 
-        execv(exePath.c_str(), argv.data());
-        ALOGE("execv(%s) failed: errno=%d (%s)", exePath.c_str(), errno, strerror(errno));
+        execve(exePath.c_str(), argv.data(), envp.data());
+        int err = errno;
+        dprintf(STDERR_FILENO, "execve(%s) failed: errno=%d (%s)\\n", exePath.c_str(), err, strerror(err));
+        ALOGE("execve(%s) failed: errno=%d (%s)", exePath.c_str(), err, strerror(err));
         _exit(127);
     }
 
@@ -570,6 +613,511 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStopQemu(
 }
 `,
 
+    [`app/src/main/java/${packagePath}/vm/DiskImageManager.kt`]: `package ${packageName}.vm
+
+import android.content.Context
+import android.net.Uri
+import android.os.StatFs
+import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class Qcow2ValidationResult(
+    val valid: Boolean,
+    val version: Int = 0,
+    val clusterBits: Int = 0,
+    val virtualSizeBytes: Long = 0L,
+    val fileSizeBytes: Long = 0L,
+    val errorMessage: String? = null
+)
+
+sealed class DiskStatus {
+    data object Missing : DiskStatus()
+
+    data class Ready(
+        val path: String,
+        val displayName: String,
+        val fileSizeBytes: Long,
+        val qcow2Version: Int,
+        val virtualSizeBytes: Long
+    ) : DiskStatus()
+
+    data class Invalid(
+        val path: String,
+        val displayName: String,
+        val reason: String
+    ) : DiskStatus()
+}
+
+interface DiskImportListener {
+    fun onProgress(fileName: String, bytesCopied: Long, totalBytes: Long)
+}
+
+class DiskImageManager(private val context: Context) {
+    companion object {
+        private const val PREFS_NAME = "droidforge_vm_prefs"
+        private const val KEY_ACTIVE_DISK_PATH = "active_disk_path"
+        private const val KEY_ACTIVE_DISK_NAME = "active_disk_name"
+        private const val KEY_ACTIVE_DISK_SIZE_BYTES = "active_disk_size_bytes"
+
+        private const val DEFAULT_LEGACY_DISK_NAME = "ubuntu-24.04-arm64.qcow2"
+        private const val DISKS_SUBDIR = "disks"
+        private const val TMP_SUFFIX = ".importing.tmp"
+        private const val MIN_QCOW2_V2_HEADER_BYTES = 72
+        private const val MIN_QCOW2_V3_HEADER_BYTES = 104
+        private const val COPY_BUFFER_BYTES = 256 * 1024
+        private const val MIN_FREE_SPACE_MARGIN_BYTES = 4L * 1024L * 1024L
+
+        fun formatBytes(bytes: Long): String {
+            if (bytes < 1024L) return "\$bytes B"
+            val kib = bytes / 1024.0
+            if (kib < 1024.0) return String.format(Locale.US, "%.1f KB", kib)
+            val mib = kib / 1024.0
+            if (mib < 1024.0) return String.format(Locale.US, "%.1f MB", mib)
+            val gib = mib / 1024.0
+            return String.format(Locale.US, "%.2f GB", gib)
+        }
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val disksDir = File(context.filesDir, DISKS_SUBDIR)
+
+    fun getDefaultDiskPath(): String {
+        val saved = prefs.getString(KEY_ACTIVE_DISK_PATH, null)
+        if (!saved.isNullOrBlank()) return saved
+        return File(context.filesDir, DEFAULT_LEGACY_DISK_NAME).absolutePath
+    }
+
+    fun cleanupStaleTempFiles() {
+        if (!disksDir.exists()) return
+        disksDir.listFiles()?.forEach { child ->
+            if (child.isFile && child.name.endsWith(TMP_SUFFIX)) {
+                child.delete()
+            }
+        }
+    }
+
+    fun validateQcow2Header(header: ByteArray, readLen: Int, totalFileSize: Long): Qcow2ValidationResult {
+        if (readLen < MIN_QCOW2_V2_HEADER_BYTES || totalFileSize < MIN_QCOW2_V2_HEADER_BYTES) {
+            return Qcow2ValidationResult(
+                valid = false,
+                fileSizeBytes = totalFileSize,
+                errorMessage = "File too small (\${totalFileSize} bytes) to contain a valid QCOW2 header"
+            )
+        }
+
+        val magicOk = header[0] == 'Q'.code.toByte() &&
+            header[1] == 'F'.code.toByte() &&
+            header[2] == 'I'.code.toByte() &&
+            header[3] == 0xFB.toByte()
+
+        if (!magicOk) {
+            return Qcow2ValidationResult(
+                valid = false,
+                fileSizeBytes = totalFileSize,
+                errorMessage = "Invalid QCOW2 magic signature (expected QFI\\\\xfb)"
+            )
+        }
+
+        val buf = ByteBuffer.wrap(header, 0, readLen).order(ByteOrder.BIG_ENDIAN)
+        val version = buf.getInt(4)
+        if (version != 2 && version != 3) {
+            return Qcow2ValidationResult(
+                valid = false,
+                version = version,
+                fileSizeBytes = totalFileSize,
+                errorMessage = "Unsupported QCOW2 version: \$version (expected 2 or 3)"
+            )
+        }
+
+        val clusterBits = buf.getInt(20)
+        if (clusterBits !in 9..21) {
+            return Qcow2ValidationResult(
+                valid = false,
+                version = version,
+                clusterBits = clusterBits,
+                fileSizeBytes = totalFileSize,
+                errorMessage = "Invalid QCOW2 cluster_bits=\$clusterBits (expected 9..21)"
+            )
+        }
+
+        val virtualSize = buf.getLong(24)
+        if (virtualSize <= 0L) {
+            return Qcow2ValidationResult(
+                valid = false,
+                version = version,
+                clusterBits = clusterBits,
+                virtualSizeBytes = virtualSize,
+                fileSizeBytes = totalFileSize,
+                errorMessage = "Invalid QCOW2 virtual size: \$virtualSize"
+            )
+        }
+
+        if (version == 3) {
+            if (readLen < MIN_QCOW2_V3_HEADER_BYTES || totalFileSize < MIN_QCOW2_V3_HEADER_BYTES) {
+                return Qcow2ValidationResult(
+                    valid = false,
+                    version = version,
+                    clusterBits = clusterBits,
+                    virtualSizeBytes = virtualSize,
+                    fileSizeBytes = totalFileSize,
+                    errorMessage = "Truncated QCOW2 v3 header"
+                )
+            }
+            val headerLength = buf.getInt(96)
+            if (headerLength < MIN_QCOW2_V3_HEADER_BYTES) {
+                return Qcow2ValidationResult(
+                    valid = false,
+                    version = version,
+                    clusterBits = clusterBits,
+                    virtualSizeBytes = virtualSize,
+                    fileSizeBytes = totalFileSize,
+                    errorMessage = "Invalid QCOW2 v3 header_length=\$headerLength"
+                )
+            }
+        }
+
+        return Qcow2ValidationResult(
+            valid = true,
+            version = version,
+            clusterBits = clusterBits,
+            virtualSizeBytes = virtualSize,
+            fileSizeBytes = totalFileSize
+        )
+    }
+
+    fun validateQcow2File(file: File): Qcow2ValidationResult {
+        if (!file.exists()) {
+            return Qcow2ValidationResult(valid = false, errorMessage = "File does not exist: \${file.absolutePath}")
+        }
+        if (!file.isFile || !file.canRead()) {
+            return Qcow2ValidationResult(valid = false, errorMessage = "Disk file is unreadable: \${file.absolutePath}")
+        }
+        val length = file.length()
+        if (length <= 0L) {
+            return Qcow2ValidationResult(valid = false, fileSizeBytes = length, errorMessage = "Disk file is empty (0 bytes)")
+        }
+
+        return try {
+            val header = ByteArray(MIN_QCOW2_V3_HEADER_BYTES)
+            val bytesRead = FileInputStream(file).use { input ->
+                var totalRead = 0
+                while (totalRead < header.size) {
+                    val n = input.read(header, totalRead, header.size - totalRead)
+                    if (n <= 0) break
+                    totalRead += n
+                }
+                totalRead
+            }
+            validateQcow2Header(header, bytesRead, length)
+        } catch (e: IOException) {
+            Qcow2ValidationResult(
+                valid = false,
+                fileSizeBytes = length,
+                errorMessage = "Failed to read QCOW2 header: \${e.message ?: "I/O error"}"
+            )
+        }
+    }
+
+    fun resolveActiveDisk(): DiskStatus {
+        cleanupStaleTempFiles()
+
+        val savedPath = prefs.getString(KEY_ACTIVE_DISK_PATH, null)
+        val savedName = prefs.getString(KEY_ACTIVE_DISK_NAME, null)
+        if (!savedPath.isNullOrBlank()) {
+            val savedFile = File(savedPath)
+            if (savedFile.exists()) {
+                val displayName = savedName?.takeIf { it.isNotBlank() } ?: savedFile.name
+                val validation = validateQcow2File(savedFile)
+                return if (validation.valid) {
+                    DiskStatus.Ready(
+                        path = savedFile.absolutePath,
+                        displayName = displayName,
+                        fileSizeBytes = validation.fileSizeBytes,
+                        qcow2Version = validation.version,
+                        virtualSizeBytes = validation.virtualSizeBytes
+                    )
+                } else {
+                    DiskStatus.Invalid(
+                        path = savedFile.absolutePath,
+                        displayName = displayName,
+                        reason = validation.errorMessage ?: "Invalid QCOW2 image"
+                    )
+                }
+            }
+        }
+
+        val legacyFile = File(context.filesDir, DEFAULT_LEGACY_DISK_NAME)
+        if (legacyFile.exists()) {
+            val validation = validateQcow2File(legacyFile)
+            return if (validation.valid) {
+                persistActiveDisk(legacyFile.absolutePath, legacyFile.name, validation.fileSizeBytes)
+                DiskStatus.Ready(
+                    path = legacyFile.absolutePath,
+                    displayName = legacyFile.name,
+                    fileSizeBytes = validation.fileSizeBytes,
+                    qcow2Version = validation.version,
+                    virtualSizeBytes = validation.virtualSizeBytes
+                )
+            } else {
+                DiskStatus.Invalid(
+                    path = legacyFile.absolutePath,
+                    displayName = legacyFile.name,
+                    reason = validation.errorMessage ?: "Invalid QCOW2 image"
+                )
+            }
+        }
+
+        if (disksDir.exists()) {
+            val candidate = disksDir.listFiles()
+                ?.firstOrNull { it.isFile && !it.name.endsWith(TMP_SUFFIX) }
+            if (candidate != null) {
+                val validation = validateQcow2File(candidate)
+                if (validation.valid) {
+                    persistActiveDisk(candidate.absolutePath, candidate.name, validation.fileSizeBytes)
+                    return DiskStatus.Ready(
+                        path = candidate.absolutePath,
+                        displayName = candidate.name,
+                        fileSizeBytes = validation.fileSizeBytes,
+                        qcow2Version = validation.version,
+                        virtualSizeBytes = validation.virtualSizeBytes
+                    )
+                }
+            }
+        }
+
+        return DiskStatus.Missing
+    }
+
+    fun clearActiveDiskPreference() {
+        prefs.edit()
+            .remove(KEY_ACTIVE_DISK_PATH)
+            .remove(KEY_ACTIVE_DISK_NAME)
+            .remove(KEY_ACTIVE_DISK_SIZE_BYTES)
+            .commit()
+    }
+
+    private fun persistActiveDisk(path: String, displayName: String, sizeBytes: Long) {
+        prefs.edit()
+            .putString(KEY_ACTIVE_DISK_PATH, path)
+            .putString(KEY_ACTIVE_DISK_NAME, displayName)
+            .putLong(KEY_ACTIVE_DISK_SIZE_BYTES, sizeBytes)
+            .commit()
+    }
+
+    private fun queryUriMetadata(uri: Uri): Pair<String, Long> {
+        if (uri.scheme == "file") {
+            val f = uri.path?.let { File(it) }
+            if (f != null && f.exists()) {
+                return f.name to f.length()
+            }
+        }
+
+        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "ubuntu-guest.qcow2"
+        var sizeBytes = -1L
+
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0) {
+                    val queriedName = cursor.getString(nameIdx)
+                    if (!queriedName.isNullOrBlank()) {
+                        displayName = queriedName
+                    }
+                }
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    sizeBytes = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+
+        return displayName to sizeBytes
+    }
+
+    private fun sanitizeFileName(rawName: String): String {
+        val base = rawName.substringAfterLast('/').substringAfterLast('\\\\')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('.')
+        val nonEmpty = if (base.isBlank() || base == "." || base == "..") {
+            DEFAULT_LEGACY_DISK_NAME
+        } else {
+            base
+        }
+        return if (nonEmpty.endsWith(".qcow2", ignoreCase = true) || nonEmpty.endsWith(".img", ignoreCase = true)) {
+            nonEmpty
+        } else {
+            "\$nonEmpty.qcow2"
+        }
+    }
+
+    fun importFromUri(
+        uri: Uri,
+        listener: DiskImportListener? = null,
+        cancelled: AtomicBoolean = AtomicBoolean(false)
+    ): Result<DiskStatus.Ready> {
+        if (!disksDir.exists() && !disksDir.mkdirs()) {
+            return Result.failure(IOException("Unable to create private disk directory: \${disksDir.absolutePath}"))
+        }
+        cleanupStaleTempFiles()
+
+        val (rawDisplayName, expectedSizeBytes) = queryUriMetadata(uri)
+        val safeName = sanitizeFileName(rawDisplayName)
+
+        val availableBytes = StatFs(disksDir.absolutePath).availableBytes
+        if (expectedSizeBytes > 0L && availableBytes < expectedSizeBytes + MIN_FREE_SPACE_MARGIN_BYTES) {
+            return Result.failure(
+                IOException(
+                    "Insufficient storage space: selected disk needs \${formatBytes(expectedSizeBytes)}, " +
+                        "only \${formatBytes(availableBytes)} available in app storage."
+                )
+            )
+        }
+
+        val tempFile = File(disksDir, "\$safeName\$TMP_SUFFIX")
+        val targetFile = File(disksDir, safeName)
+        if (tempFile.exists()) tempFile.delete()
+
+        var copiedBytes = 0L
+        var committed = false
+
+        try {
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: return Result.failure(IOException("Cannot open selected document URI for reading."))
+
+            inputStream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    var headerValidated = false
+                    var lastProgressReportMs = 0L
+                    val headerAccum = ByteArray(MIN_QCOW2_V3_HEADER_BYTES)
+                    var headerAccumLen = 0
+
+                    while (true) {
+                        if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                            throw IOException("Import cancelled before completion.")
+                        }
+
+                        val bytesRead = input.read(buffer)
+                        if (bytesRead < 0) break
+                        if (bytesRead == 0) continue
+
+                        if (!headerValidated) {
+                            val needed = minOf(bytesRead, headerAccum.size - headerAccumLen)
+                            if (needed > 0) {
+                                System.arraycopy(buffer, 0, headerAccum, headerAccumLen, needed)
+                                headerAccumLen += needed
+                            }
+                            if (headerAccumLen >= MIN_QCOW2_V3_HEADER_BYTES) {
+                                val effectiveTotal = if (expectedSizeBytes > 0L) expectedSizeBytes else headerAccumLen.toLong()
+                                val preCheck = validateQcow2Header(headerAccum, headerAccumLen, effectiveTotal)
+                                if (!preCheck.valid) {
+                                    throw IOException("Selected file is not a valid QCOW2 disk: \${preCheck.errorMessage}")
+                                }
+                                headerValidated = true
+                            }
+                        }
+
+                        output.write(buffer, 0, bytesRead)
+                        copiedBytes += bytesRead
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastProgressReportMs >= 100L || copiedBytes == expectedSizeBytes) {
+                            lastProgressReportMs = now
+                            listener?.onProgress(safeName, copiedBytes, expectedSizeBytes)
+                        }
+                    }
+
+                    output.flush()
+                    output.fd.sync()
+                }
+            }
+
+            listener?.onProgress(safeName, copiedBytes, expectedSizeBytes)
+
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                return Result.failure(IOException("Copied file is empty or missing after transfer."))
+            }
+
+            if (expectedSizeBytes > 0L && tempFile.length() != expectedSizeBytes) {
+                return Result.failure(
+                    IOException(
+                        "Incomplete copy: expected \${formatBytes(expectedSizeBytes)} (\$expectedSizeBytes bytes), " +
+                            "copied \${formatBytes(tempFile.length())} (\${tempFile.length()} bytes)."
+                    )
+                )
+            }
+
+            val postValidation = validateQcow2File(tempFile)
+            if (!postValidation.valid) {
+                return Result.failure(
+                    IOException("Copied file failed QCOW2 integrity verification: \${postValidation.errorMessage}")
+                )
+            }
+
+            if (targetFile.exists() && !targetFile.delete()) {
+                return Result.failure(IOException("Unable to replace existing disk file at \${targetFile.absolutePath}"))
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                return Result.failure(IOException("Failed to finalize imported disk file at \${targetFile.absolutePath}"))
+            }
+
+            disksDir.listFiles()?.forEach { other ->
+                if (other.isFile && other.absolutePath != targetFile.absolutePath) {
+                    other.delete()
+                }
+            }
+            val legacy = File(context.filesDir, DEFAULT_LEGACY_DISK_NAME)
+            if (legacy.exists() && legacy.absolutePath != targetFile.absolutePath) {
+                legacy.delete()
+            }
+
+            persistActiveDisk(targetFile.absolutePath, safeName, targetFile.length())
+            committed = true
+
+            return Result.success(
+                DiskStatus.Ready(
+                    path = targetFile.absolutePath,
+                    displayName = safeName,
+                    fileSizeBytes = targetFile.length(),
+                    qcow2Version = postValidation.version,
+                    virtualSizeBytes = postValidation.virtualSizeBytes
+                )
+            )
+        } catch (e: IOException) {
+            return Result.failure(e)
+        } catch (e: SecurityException) {
+            return Result.failure(IOException("Storage permission denied for selected file: \${e.message}", e))
+        } catch (e: Throwable) {
+            return Result.failure(IOException("Unexpected import failure: \${e.message ?: e::class.java.simpleName}", e))
+        } finally {
+            if (!committed && tempFile.exists()) {
+                tempFile.delete()
+            }
+        }
+    }
+
+    fun importFromLocalFile(sourceFile: File, listener: DiskImportListener? = null): Result<DiskStatus.Ready> {
+        if (!sourceFile.exists() || !sourceFile.isFile || !sourceFile.canRead()) {
+            return Result.failure(IOException("Source disk file does not exist or is unreadable: \${sourceFile.absolutePath}"))
+        }
+        return importFromUri(Uri.fromFile(sourceFile), listener)
+    }
+}
+`,
+
     [`app/src/main/java/${packagePath}/vm/GuestVmEngine.kt`]: `package ${packageName}.vm
 
 import android.content.Context
@@ -582,6 +1130,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class VmLaunchConfig(
@@ -598,6 +1147,12 @@ data class VmLaunchConfig(
     val useKvmIfAvailable: Boolean = ${config.accelerator === 'kvm'}
 )
 
+sealed class QemuBinaryStatus {
+    data object Checking : QemuBinaryStatus()
+    data class Ready(val path: String, val versionBanner: String) : QemuBinaryStatus()
+    data class Failed(val path: String, val reason: String) : QemuBinaryStatus()
+}
+
 interface VmEventListener {
     fun onOutput(line: String, isError: Boolean)
     fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
@@ -607,6 +1162,7 @@ class GuestVmEngine(private val context: Context) {
     companion object {
         private const val TAG = "GuestVmEngine"
         private const val MAX_ARM32_HOST_RAM_MB = 768
+        private const val PROMPT_FLUSH_IDLE_MS = 180L
 
         init {
             System.loadLibrary("qemu_native_bridge")
@@ -614,7 +1170,7 @@ class GuestVmEngine(private val context: Context) {
     }
 
     private external fun nativeFileExistsExecutable(path: String): Boolean
-    private external fun nativeStartQemu(qemuPath: String, args: Array<String>): Int
+    private external fun nativeStartQemu(qemuPath: String, args: Array<String>, tmpDir: String, homeDir: String): Int
     private external fun nativeIsProcessAlive(pid: Int): Boolean
     private external fun nativeGetLastExitCode(): Int
     private external fun nativeReadOutput(readStderr: Boolean): ByteArray?
@@ -623,6 +1179,7 @@ class GuestVmEngine(private val context: Context) {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
+    private val diskManager = DiskImageManager(context)
 
     @Volatile
     var currentPid: Int = -1
@@ -650,15 +1207,51 @@ class GuestVmEngine(private val context: Context) {
         return nativeFileExistsExecutable(getNativeQemuBinaryPath())
     }
 
+    fun probeQemuBinary(): QemuBinaryStatus {
+        val qemuBin = getNativeQemuBinaryPath()
+        if (!nativeFileExistsExecutable(qemuBin)) {
+            return QemuBinaryStatus.Failed(qemuBin, "Executable not found or missing +x in nativeLibraryDir")
+        }
+
+        return try {
+            val pb = ProcessBuilder(qemuBin, "--version")
+                .redirectErrorStream(true)
+            pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
+            pb.environment()["HOME"] = context.filesDir.absolutePath
+
+            val proc = pb.start()
+            val finished = proc.waitFor(5, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return QemuBinaryStatus.Failed(qemuBin, "Timed out executing --version on \${getRuntimeAbi()}")
+            }
+            val output = proc.inputStream.bufferedReader().readText().trim()
+            val exitCode = proc.exitValue()
+            if (exitCode == 0 && output.contains("QEMU")) {
+                val firstLine = output.lineSequence().firstOrNull { it.isNotBlank() } ?: output
+                QemuBinaryStatus.Ready(qemuBin, firstLine)
+            } else {
+                QemuBinaryStatus.Failed(
+                    qemuBin,
+                    "exit=\$exitCode (\${output.ifBlank { "no output" }})"
+                )
+            }
+        } catch (t: Throwable) {
+            QemuBinaryStatus.Failed(qemuBin, t.message ?: t::class.java.simpleName)
+        }
+    }
+
     fun createDiskImage(outputPath: String, sizeGb: Int): Pair<Boolean, String> {
         val qemuImg = getNativeQemuImgPath()
         if (!nativeFileExistsExecutable(qemuImg)) {
             return false to "libqemu-img.so not found or not executable at \$qemuImg"
         }
         return try {
-            val proc = ProcessBuilder(qemuImg, "create", "-f", "qcow2", outputPath, "\${sizeGb}G")
+            val pb = ProcessBuilder(qemuImg, "create", "-f", "qcow2", outputPath, "\${sizeGb}G")
                 .redirectErrorStream(true)
-                .start()
+            pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
+            pb.environment()["HOME"] = context.filesDir.absolutePath
+            val proc = pb.start()
             val out = proc.inputStream.bufferedReader().readText()
             val code = proc.waitFor()
             (code == 0) to out.ifBlank { "qemu-img exited with code \$code" }
@@ -694,6 +1287,7 @@ class GuestVmEngine(private val context: Context) {
         args += listOf("-smp", effectiveCores.toString())
         args += listOf("-m", "\${effectiveRamMb}M")
         args += listOf("-nographic")
+        args += listOf("-monitor", "none")
         args += listOf("-serial", "stdio")
         args += listOf("-qmp", "unix:\${getQmpSocketPath()},server=on,wait=off")
 
@@ -734,11 +1328,36 @@ class GuestVmEngine(private val context: Context) {
             return -2
         }
 
+        if (config.diskPath.isBlank()) {
+            listener.onOutput("ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' first.", true)
+            listener.onStateChanged(false, -1, -10)
+            return -10
+        }
+
         val diskFile = File(config.diskPath)
-        if (!diskFile.exists()) {
+        if (!diskFile.exists() || !diskFile.isFile) {
             listener.onOutput("ERROR: Guest disk image not found at \${config.diskPath}", true)
             listener.onStateChanged(false, -1, -10)
             return -10
+        }
+        if (!diskFile.canRead() || diskFile.length() <= 0L) {
+            listener.onOutput("ERROR: Guest disk image cannot be read or is empty at \${config.diskPath}", true)
+            listener.onStateChanged(false, -1, -11)
+            return -11
+        }
+        if (config.diskFormat.equals("qcow2", ignoreCase = true)) {
+            val validation = diskManager.validateQcow2File(diskFile)
+            if (!validation.valid) {
+                listener.onOutput("ERROR: Invalid QCOW2 disk image (\${diskFile.name}): \${validation.errorMessage}", true)
+                listener.onStateChanged(false, -1, -11)
+                return -11
+            }
+        }
+
+        val hasBios = !config.biosPath.isNullOrBlank() && File(config.biosPath).exists()
+        val hasKernel = !config.kernelPath.isNullOrBlank() && File(config.kernelPath).exists()
+        if (!hasBios && !hasKernel) {
+            listener.onOutput("WARN: Neither edk2-aarch64-code.fd BIOS nor -kernel found; UART may stay silent if disk relies on external firmware.", false)
         }
 
         val qmpSocket = File(getQmpSocketPath())
@@ -756,7 +1375,12 @@ class GuestVmEngine(private val context: Context) {
         Log.i(TAG, "Starting \$qemuBin \${args.joinToString(" ")}")
         listener.onOutput("Exec: \$qemuBin \${args.joinToString(" ")}", false)
 
-        val pid = nativeStartQemu(qemuBin, args)
+        val pid = nativeStartQemu(
+            qemuBin,
+            args,
+            context.cacheDir.absolutePath,
+            context.filesDir.absolutePath
+        )
         if (pid <= 0) {
             listener.onOutput("ERROR: nativeStartQemu failed with code \$pid", true)
             listener.onStateChanged(false, -1, pid)
@@ -768,6 +1392,12 @@ class GuestVmEngine(private val context: Context) {
             listener.onStateChanged(true, pid, null)
             startProcessMonitor(pid, listener)
         } else {
+            val errOut = StringBuilder()
+            val outRem = StringBuilder()
+            drainStreams(listener, outRem, errOut)
+            if (outRem.isNotEmpty()) listener.onOutput(outRem.toString(), false)
+            if (errOut.isNotEmpty()) listener.onOutput(errOut.toString(), true)
+
             val exitCode = nativeGetLastExitCode()
             currentPid = -1
             listener.onOutput("ERROR: QEMU exited immediately with code \$exitCode", true)
@@ -777,33 +1407,81 @@ class GuestVmEngine(private val context: Context) {
         return pid
     }
 
-    private fun drainPipes(listener: VmEventListener) {
+    private fun consumeTextChunk(
+        chunk: String,
+        partialBuffer: StringBuilder,
+        isError: Boolean,
+        listener: VmEventListener
+    ) {
+        for (ch in chunk) {
+            if (ch == '\\r') continue
+            if (ch == '\\n') {
+                if (partialBuffer.isNotEmpty()) {
+                    listener.onOutput(partialBuffer.toString(), isError)
+                    partialBuffer.setLength(0)
+                }
+            } else {
+                partialBuffer.append(ch)
+            }
+        }
+    }
+
+    private fun drainStreams(
+        listener: VmEventListener,
+        stdoutPartial: StringBuilder,
+        stderrPartial: StringBuilder
+    ): Boolean {
+        var receivedData = false
+
         val outBytes = nativeReadOutput(false)
         if (outBytes != null && outBytes.isNotEmpty()) {
-            outBytes.toString(Charsets.UTF_8)
-                .lineSequence()
-                .filter { it.isNotEmpty() }
-                .forEach { listener.onOutput(it, false) }
+            receivedData = true
+            consumeTextChunk(outBytes.toString(Charsets.UTF_8), stdoutPartial, false, listener)
         }
 
         val errBytes = nativeReadOutput(true)
         if (errBytes != null && errBytes.isNotEmpty()) {
-            errBytes.toString(Charsets.UTF_8)
-                .lineSequence()
-                .filter { it.isNotEmpty() }
-                .forEach { listener.onOutput(it, true) }
+            receivedData = true
+            consumeTextChunk(errBytes.toString(Charsets.UTF_8), stderrPartial, true, listener)
         }
+
+        return receivedData
     }
 
     private fun startProcessMonitor(pid: Int, listener: VmEventListener) {
         monitoring.set(true)
         ioExecutor.execute {
+            val stdoutPartial = StringBuilder()
+            val stderrPartial = StringBuilder()
+            var lastRxTimeMs = System.currentTimeMillis()
+
             try {
                 while (monitoring.get()) {
-                    drainPipes(listener)
+                    val gotData = drainStreams(listener, stdoutPartial, stderrPartial)
+                    val now = System.currentTimeMillis()
+                    if (gotData) {
+                        lastRxTimeMs = now
+                    } else if (now - lastRxTimeMs >= PROMPT_FLUSH_IDLE_MS) {
+                        if (stdoutPartial.isNotEmpty()) {
+                            listener.onOutput(stdoutPartial.toString(), false)
+                            stdoutPartial.setLength(0)
+                        }
+                        if (stderrPartial.isNotEmpty()) {
+                            listener.onOutput(stderrPartial.toString(), true)
+                            stderrPartial.setLength(0)
+                        }
+                    }
 
                     if (!nativeIsProcessAlive(pid)) {
-                        drainPipes(listener)
+                        drainStreams(listener, stdoutPartial, stderrPartial)
+                        if (stdoutPartial.isNotEmpty()) {
+                            listener.onOutput(stdoutPartial.toString(), false)
+                            stdoutPartial.setLength(0)
+                        }
+                        if (stderrPartial.isNotEmpty()) {
+                            listener.onOutput(stderrPartial.toString(), true)
+                            stderrPartial.setLength(0)
+                        }
                         val exitCode = nativeGetLastExitCode()
                         currentPid = -1
                         monitoring.set(false)
@@ -831,9 +1509,12 @@ class GuestVmEngine(private val context: Context) {
     }
 
     fun sendQmpCommand(executeCommand: String): String {
+        if (!isRunning()) {
+            return "{\\"error\\":\\"QEMU process is not running\\"}"
+        }
         val sockPath = getQmpSocketPath()
         if (!File(sockPath).exists()) {
-            return "{\\"error\\":\\"QMP socket not created\\"}"
+            return "{\\"error\\":\\"QMP socket not created at \$sockPath\\"}"
         }
         return try {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
@@ -912,25 +1593,38 @@ class GuestVmEngine(private val context: Context) {
 
     [`app/src/main/java/${packagePath}/MainActivity.kt`]: `package ${packageName}
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import ${packageName}.vm.DiskImageManager
+import ${packageName}.vm.DiskImportListener
+import ${packageName}.vm.DiskStatus
 import ${packageName}.vm.GuestVmEngine
+import ${packageName}.vm.QemuBinaryStatus
 import ${packageName}.vm.VmEventListener
 import ${packageName}.vm.VmLaunchConfig
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private lateinit var vmEngine: GuestVmEngine
+    private lateinit var diskManager: DiskImageManager
+    private val workerExecutor = Executors.newCachedThreadPool()
+    private val importCancelled = AtomicBoolean(false)
 
     private fun extractAssetIfNeeded(assetPath: String, destFile: File) {
         if (destFile.exists()) return
@@ -948,6 +1642,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         vmEngine = GuestVmEngine(applicationContext)
+        diskManager = DiskImageManager(applicationContext)
         extractAssetIfNeeded("qemu/edk2-aarch64-code.fd", File(filesDir, "edk2-aarch64-code.fd"))
         enableEdgeToEdge()
 
@@ -957,22 +1652,33 @@ class MainActivity : ComponentActivity() {
                 var activePid by remember { mutableIntStateOf(-1) }
                 var uartInput by remember { mutableStateOf("") }
                 val logs = remember { mutableStateListOf<String>() }
-                val qemuInstalled = remember { vmEngine.isQemuBinaryInstalled() }
+
+                var binaryStatus by remember { mutableStateOf<QemuBinaryStatus>(QemuBinaryStatus.Checking) }
+                var diskStatus by remember { mutableStateOf<DiskStatus>(diskManager.resolveActiveDisk()) }
+
+                var isImporting by remember { mutableStateOf(false) }
+                var importFileName by remember { mutableStateOf("") }
+                var importCopiedBytes by remember { mutableLongStateOf(0L) }
+                var importTotalBytes by remember { mutableLongStateOf(-1L) }
+
                 val runtimeAbi = remember { vmEngine.getRuntimeAbi() }
                 val is64BitHost = remember { vmEngine.isHost64Bit() }
 
-                val diskPath = File(filesDir, "ubuntu-24.04-arm64.qcow2").absolutePath
                 val kernelPath = File(filesDir, "vmlinuz-arm64").absolutePath
                 val initrdPath = File(filesDir, "initrd-arm64").absolutePath
                 val biosPath = File(filesDir, "edk2-aarch64-code.fd").absolutePath
 
+                fun appendLog(line: String, isError: Boolean = false) {
+                    runOnUiThread {
+                        logs.add(0, if (isError) "[ERR] \$line" else line)
+                        if (logs.size > 300) logs.removeAt(logs.lastIndex)
+                    }
+                }
+
                 val listener = remember {
                     object : VmEventListener {
                         override fun onOutput(line: String, isError: Boolean) {
-                            runOnUiThread {
-                                logs.add(0, if (isError) "[ERR] \$line" else line)
-                                if (logs.size > 300) logs.removeAt(logs.lastIndex)
-                            }
+                            appendLog(line, isError)
                         }
 
                         override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {
@@ -981,14 +1687,124 @@ class MainActivity : ComponentActivity() {
                                 activePid = pid
                                 if (!running && exitCode != null) {
                                     logs.add(0, "[QEMU] State -> STOPPED (exitCode=\$exitCode)")
+                                    if (logs.size > 300) logs.removeAt(logs.lastIndex)
                                 }
                             }
                         }
                     }
                 }
 
+                LaunchedEffect(Unit) {
+                    workerExecutor.execute {
+                        val probed = vmEngine.probeQemuBinary()
+                        val resolvedDisk = diskManager.resolveActiveDisk()
+                        runOnUiThread {
+                            binaryStatus = probed
+                            diskStatus = resolvedDisk
+                        }
+                        when (probed) {
+                            is QemuBinaryStatus.Ready ->
+                                appendLog("[HOST] Verified QEMU execution: \${probed.versionBanner}")
+                            is QemuBinaryStatus.Failed ->
+                                appendLog("QEMU binary verification failed (\$runtimeAbi): \${probed.reason}", isError = true)
+                            QemuBinaryStatus.Checking -> Unit
+                        }
+                        when (resolvedDisk) {
+                            is DiskStatus.Ready ->
+                                appendLog(
+                                    "[DISK] Verified \${resolvedDisk.displayName} " +
+                                        "(\${DiskImageManager.formatBytes(resolvedDisk.fileSizeBytes)}, " +
+                                        "QCOW2 v\${resolvedDisk.qcow2Version}) at \${resolvedDisk.path}"
+                                )
+                            is DiskStatus.Invalid ->
+                                appendLog("Disk image invalid (\${resolvedDisk.displayName}): \${resolvedDisk.reason}", isError = true)
+                            DiskStatus.Missing -> Unit
+                        }
+                    }
+                }
+
+                val importPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri: Uri? ->
+                    if (uri == null) {
+                        appendLog("[DISK] File selection cancelled.")
+                        return@rememberLauncherForActivityResult
+                    }
+                    if (isRunning || isImporting) {
+                        appendLog("Cannot import disk while VM is running or another import is active.", isError = true)
+                        return@rememberLauncherForActivityResult
+                    }
+
+                    importCancelled.set(false)
+                    isImporting = true
+                    importFileName = uri.lastPathSegment?.substringAfterLast('/') ?: "ubuntu.qcow2"
+                    importCopiedBytes = 0L
+                    importTotalBytes = -1L
+                    appendLog("[DISK] Copying selected image via Storage Access Framework into app storage...")
+
+                    workerExecutor.execute {
+                        val result = diskManager.importFromUri(
+                            uri = uri,
+                            listener = object : DiskImportListener {
+                                override fun onProgress(fileName: String, bytesCopied: Long, totalBytes: Long) {
+                                    runOnUiThread {
+                                        importFileName = fileName
+                                        importCopiedBytes = bytesCopied
+                                        importTotalBytes = totalBytes
+                                    }
+                                }
+                            },
+                            cancelled = importCancelled
+                        )
+
+                        runOnUiThread {
+                            isImporting = false
+                            result.onSuccess { ready ->
+                                diskStatus = ready
+                                appendLog(
+                                    "[DISK] Ready: \${ready.displayName} " +
+                                        "(\${DiskImageManager.formatBytes(ready.fileSizeBytes)}, " +
+                                        "QCOW2 v\${ready.qcow2Version}, virtual \${DiskImageManager.formatBytes(ready.virtualSizeBytes)}) " +
+                                        "-> \${ready.path}"
+                                )
+                            }.onFailure { err ->
+                                diskStatus = diskManager.resolveActiveDisk()
+                                appendLog("Disk import failed: \${err.message ?: "Unknown error"}", isError = true)
+                            }
+                        }
+                    }
+                }
+
+                val binaryText = when (val b = binaryStatus) {
+                    QemuBinaryStatus.Checking -> "Binary (\${vmEngine.getNativeQemuBinaryPath()}): CHECKING..."
+                    is QemuBinaryStatus.Ready -> "Binary (\${vmEngine.getNativeQemuBinaryPath()}): READY (\${b.versionBanner})"
+                    is QemuBinaryStatus.Failed -> "Binary (\${vmEngine.getNativeQemuBinaryPath()}): FAILED (\${b.reason})"
+                }
+
+                val diskText = if (isImporting) {
+                    val pct = if (importTotalBytes > 0L) {
+                        ((importCopiedBytes * 100L) / importTotalBytes).coerceIn(0L, 100L)
+                    } else null
+                    val pctText = if (pct != null) "\$pct%" else DiskImageManager.formatBytes(importCopiedBytes)
+                    "Disk (\$importFileName): IMPORTING (\$pctText)"
+                } else {
+                    when (val d = diskStatus) {
+                        is DiskStatus.Ready ->
+                            "Disk (\${d.displayName}): READY (\${DiskImageManager.formatBytes(d.fileSizeBytes)}, QCOW2 v\${d.qcow2Version})"
+                        is DiskStatus.Invalid ->
+                            "Disk (\${d.displayName}): INVALID (\${d.reason})"
+                        DiskStatus.Missing ->
+                            "Disk (ubuntu-24.04-arm64.qcow2): MISSING"
+                    }
+                }
+
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    Column(modifier = Modifier.padding(16.dp).fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .systemBarsPadding()
+                            .padding(16.dp)
+                            .fillMaxSize()
+                    ) {
                         Text("DroidForge Pro — Native QEMU 9.1", style = MaterialTheme.typography.titleLarge)
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
@@ -997,12 +1813,12 @@ class MainActivity : ComponentActivity() {
                             fontFamily = FontFamily.Monospace
                         )
                         Text(
-                            text = "Binary (\${vmEngine.getNativeQemuBinaryPath()}): \${if (qemuInstalled) "READY" else "MISSING"}",
+                            text = binaryText,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )
                         Text(
-                            text = "Disk (\${File(diskPath).name}): \${if (File(diskPath).exists()) "PRESENT" else "MISSING (push guest image to filesDir)"}",
+                            text = diskText,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )
@@ -1015,36 +1831,110 @@ class MainActivity : ComponentActivity() {
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                enabled = !isRunning,
+                                enabled = !isRunning && !isImporting,
                                 onClick = {
-                                    vmEngine.startVirtualMachine(
-                                        VmLaunchConfig(
-                                            ramMb = if (is64BitHost) 2048 else 512,
-                                            diskPath = diskPath,
-                                            kernelPath = if (File(kernelPath).exists()) kernelPath else null,
-                                            initrdPath = if (File(initrdPath).exists()) initrdPath else null,
-                                            biosPath = if (File(biosPath).exists()) biosPath else null
-                                        ),
-                                        listener
-                                    )
+                                    val resolved = diskManager.resolveActiveDisk()
+                                    diskStatus = resolved
+                                    when (resolved) {
+                                        DiskStatus.Missing -> {
+                                            appendLog(
+                                                "Guest disk image not found. Tap 'Import Ubuntu Disk' to select a valid .qcow2 file.",
+                                                isError = true
+                                            )
+                                        }
+                                        is DiskStatus.Invalid -> {
+                                            appendLog(
+                                                "Cannot start VM: disk image '\${resolved.displayName}' is invalid (\${resolved.reason}).",
+                                                isError = true
+                                            )
+                                        }
+                                        is DiskStatus.Ready -> {
+                                            workerExecutor.execute {
+                                                vmEngine.startVirtualMachine(
+                                                    VmLaunchConfig(
+                                                        ramMb = if (is64BitHost) 2048 else 512,
+                                                        diskPath = resolved.path,
+                                                        kernelPath = if (File(kernelPath).exists()) kernelPath else null,
+                                                        initrdPath = if (File(initrdPath).exists()) initrdPath else null,
+                                                        biosPath = if (File(biosPath).exists()) biosPath else null
+                                                    ),
+                                                    listener
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             ) {
                                 Text("Start VM")
                             }
                             Button(
                                 enabled = isRunning,
-                                onClick = { vmEngine.stopVirtualMachine(listener = listener) }
+                                onClick = {
+                                    workerExecutor.execute {
+                                        vmEngine.stopVirtualMachine(listener = listener)
+                                    }
+                                }
                             ) {
                                 Text("Stop VM")
                             }
                             OutlinedButton(
                                 enabled = isRunning,
                                 onClick = {
-                                    val status = vmEngine.sendQmpCommand("query-status")
-                                    logs.add(0, "[QMP] \$status")
+                                    workerExecutor.execute {
+                                        val status = vmEngine.sendQmpCommand("query-status")
+                                        val stillAlive = vmEngine.isRunning()
+                                        runOnUiThread {
+                                            isRunning = stillAlive
+                                            if (!stillAlive) activePid = -1
+                                        }
+                                        appendLog("[QMP] \$status", isError = status.contains("\\"error\\""))
+                                    }
                                 }
                             ) {
                                 Text("QMP Status")
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                enabled = !isRunning && !isImporting,
+                                onClick = { importPickerLauncher.launch(arrayOf("*/*")) }
+                            ) {
+                                Text("Import Ubuntu Disk")
+                            }
+                            if (isImporting) {
+                                TextButton(onClick = { importCancelled.set(true) }) {
+                                    Text("Cancel")
+                                }
+                            }
+                        }
+
+                        if (isImporting) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            if (importTotalBytes > 0L) {
+                                val fraction = (importCopiedBytes.toFloat() / importTotalBytes.toFloat()).coerceIn(0f, 1f)
+                                LinearProgressIndicator(
+                                    progress = { fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Copying \$importFileName: \${DiskImageManager.formatBytes(importCopiedBytes)} / \${DiskImageManager.formatBytes(importTotalBytes)} (\${(fraction * 100).toInt()}%)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Copying \$importFileName: \${DiskImageManager.formatBytes(importCopiedBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             }
                         }
 
@@ -1060,8 +1950,21 @@ class MainActivity : ComponentActivity() {
                             Button(
                                 enabled = isRunning && uartInput.isNotBlank(),
                                 onClick = {
-                                    vmEngine.sendSerialCommand(uartInput)
+                                    val cmd = uartInput
                                     uartInput = ""
+                                    workerExecutor.execute {
+                                        val sent = vmEngine.sendSerialCommand(cmd)
+                                        if (sent) {
+                                            appendLog("[UART TX] \$cmd")
+                                        } else {
+                                            val stillAlive = vmEngine.isRunning()
+                                            runOnUiThread {
+                                                isRunning = stillAlive
+                                                if (!stillAlive) activePid = -1
+                                            }
+                                            appendLog("UART channel not ready or QEMU process exited.", isError = true)
+                                        }
+                                    }
                                 }
                             ) {
                                 Text("Send")
@@ -1086,7 +1989,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        importCancelled.set(true)
         vmEngine.stopVirtualMachine(force = true)
+        workerExecutor.shutdownNow()
     }
 }
 `,
@@ -1095,7 +2000,11 @@ class MainActivity : ComponentActivity() {
 
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import ${packageName}.vm.DiskImageManager
+import ${packageName}.vm.DiskImportListener
+import ${packageName}.vm.DiskStatus
 import ${packageName}.vm.GuestVmEngine
+import ${packageName}.vm.QemuBinaryStatus
 import ${packageName}.vm.VmEventListener
 import ${packageName}.vm.VmLaunchConfig
 import org.junit.Assert.assertEquals
@@ -1109,6 +2018,7 @@ import java.io.File
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class QemuNativeInstrumentationTest {
@@ -1141,13 +2051,97 @@ class QemuNativeInstrumentationTest {
             File(engine.getNativeQemuImgPath()).canExecute()
         )
 
+        val probed = engine.probeQemuBinary()
+        assertTrue(
+            "Expected QEMU --version execution probe to succeed, got: \$probed",
+            probed is QemuBinaryStatus.Ready && probed.versionBanner.contains("9.1")
+        )
+
         val testDisk = File(context.cacheDir, "instrumentation-test-disk.qcow2")
         if (testDisk.exists()) testDisk.delete()
 
         val (created, msg) = engine.createDiskImage(testDisk.absolutePath, 1)
         assertTrue("qemu-img failed to create qcow2 disk: \$msg", created)
         assertTrue("qcow2 file should exist and be non-empty", testDisk.exists() && testDisk.length() > 0)
+
+        val validation = DiskImageManager(context).validateQcow2File(testDisk)
+        assertTrue("qemu-img generated file must pass QCOW2 header validation: \${validation.errorMessage}", validation.valid)
         testDisk.delete()
+    }
+
+    @Test
+    fun verifyDiskImportPersistenceAndMissingInvalidRejection() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val engine = GuestVmEngine(context)
+        val diskManager = DiskImageManager(context)
+        val logs = Collections.synchronizedList(mutableListOf<String>())
+
+        val listener = object : VmEventListener {
+            override fun onOutput(line: String, isError: Boolean) {
+                logs.add(if (isError) "[ERR] \$line" else line)
+            }
+
+            override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
+        }
+
+        val missingPid = engine.startVirtualMachine(
+            VmLaunchConfig(diskPath = File(context.cacheDir, "does-not-exist.qcow2").absolutePath),
+            listener
+        )
+        assertEquals(-10, missingPid)
+        assertFalse(engine.isRunning())
+        assertTrue(logs.any { it.contains("Guest disk image not found") })
+
+        val fakeDisk = File(context.cacheDir, "fake-disk.qcow2")
+        fakeDisk.writeText("THIS IS NOT A VALID QCOW2 FILE HEADER EVEN IF PADDED WITH EXTRA BYTES FOR TESTING PURPOSES 1234567890")
+        try {
+            val badImport = diskManager.importFromLocalFile(fakeDisk)
+            assertTrue("Non-QCOW2 file must be rejected on import", badImport.isFailure)
+
+            val invalidPid = engine.startVirtualMachine(
+                VmLaunchConfig(diskPath = fakeDisk.absolutePath),
+                listener
+            )
+            assertEquals(-11, invalidPid)
+            assertFalse(engine.isRunning())
+            assertTrue(logs.any { it.contains("Invalid QCOW2") })
+        } finally {
+            fakeDisk.delete()
+        }
+
+        val sourceDisk = File(context.cacheDir, "ubuntu-test-import.qcow2")
+        if (sourceDisk.exists()) sourceDisk.delete()
+        val (created, msg) = engine.createDiskImage(sourceDisk.absolutePath, 1)
+        assertTrue("Failed to create source QCOW2 image: \$msg", created)
+
+        val progressCallbacks = AtomicInteger(0)
+        var importedPath: String? = null
+        try {
+            val importResult = diskManager.importFromLocalFile(
+                sourceDisk,
+                object : DiskImportListener {
+                    override fun onProgress(fileName: String, bytesCopied: Long, totalBytes: Long) {
+                        progressCallbacks.incrementAndGet()
+                    }
+                }
+            )
+            assertTrue("Valid QCOW2 import should succeed: \${importResult.exceptionOrNull()?.message}", importResult.isSuccess)
+            val ready = importResult.getOrThrow()
+            importedPath = ready.path
+
+            assertTrue("Import progress callback should fire", progressCallbacks.get() > 0)
+            assertTrue("Original source file must NOT be deleted", sourceDisk.exists())
+            assertTrue("Imported copy must exist in app filesDir", File(ready.path).exists())
+            assertEquals(sourceDisk.length(), File(ready.path).length())
+
+            val reopenedStatus = DiskImageManager(context).resolveActiveDisk()
+            assertTrue("Expected DiskStatus.Ready after reopen, got \$reopenedStatus", reopenedStatus is DiskStatus.Ready)
+            assertEquals(ready.path, (reopenedStatus as DiskStatus.Ready).path)
+        } finally {
+            sourceDisk.delete()
+            importedPath?.let { File(it).delete() }
+            diskManager.clearActiveDiskPreference()
+        }
     }
 
     @Test
@@ -1238,14 +2232,15 @@ class QemuNativeInstrumentationTest {
     @Test
     fun verifyRealArm64GuestBootUnameMWhenImagesPresent() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val diskFile = File(context.filesDir, "ubuntu-24.04-arm64.qcow2")
+        val diskStatus = DiskImageManager(context).resolveActiveDisk()
         val kernelFile = File(context.filesDir, "vmlinuz-arm64")
         val initrdFile = File(context.filesDir, "initrd-arm64")
 
         assumeTrue(
-            "Skipping full Ubuntu guest boot test: push ubuntu-24.04-arm64.qcow2, vmlinuz-arm64, initrd-arm64 to filesDir first",
-            diskFile.exists() && kernelFile.exists() && initrdFile.exists()
+            "Skipping full Ubuntu guest boot test: import QCOW2 disk and push vmlinuz-arm64, initrd-arm64 to filesDir first",
+            diskStatus is DiskStatus.Ready && kernelFile.exists() && initrdFile.exists()
         )
+        val diskPath = (diskStatus as DiskStatus.Ready).path
 
         val engine = GuestVmEngine(context)
         val shellPromptLatch = CountDownLatch(1)
@@ -1267,7 +2262,7 @@ class QemuNativeInstrumentationTest {
         try {
             val pid = engine.startVirtualMachine(
                 VmLaunchConfig(
-                    diskPath = diskFile.absolutePath,
+                    diskPath = diskPath,
                     kernelPath = kernelFile.absolutePath,
                     initrdPath = initrdFile.absolutePath,
                     biosPath = extractBiosIfPresent(context)
