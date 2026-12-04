@@ -1,0 +1,79 @@
+name: Build Native QEMU 9.1 ARM64 Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    name: Cross-Compile QEMU 9.1.0 (arm64-v8a) & Build APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl xz-utils bzip2 git pkg-config \
+            meson ninja-build cmake python3 python3-pip python3-setuptools python3-tomli \
+            flex bison autoconf automake libtool gettext texinfo binutils file unzip
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK & NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+
+      - name: Cache QEMU & dependency sysroot
+        uses: actions/cache@v4
+        with:
+          path: .qemu-build-arm64/sysroot
+          key: qemu-9.1.0-arm64-sysroot-${{ hashFiles('scripts/build-qemu-android.sh') }}
+
+      - name: Cross-compile official QEMU 9.1.0 for Android arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          chmod +x scripts/build-qemu-android.sh
+          bash scripts/build-qemu-android.sh android | tee qemu-build-verification.txt
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build & verify Android APK with embedded QEMU 9.1.0
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cd android
+          gradle wrapper --gradle-version 8.9
+          chmod +x gradlew
+          ./gradlew assembleDebug -PREQUIRE_QEMU_BINARY=ON
+
+      - name: Verify APK contents & ELF architecture
+        run: |
+          mkdir -p output_apks
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          unzip -l "$APK_PATH" | tee apk-contents.txt
+          grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" apk-contents.txt
+          grep -q "lib/arm64-v8a/libqemu_native_bridge.so" apk-contents.txt
+          cp "$APK_PATH" output_apks/Virtual-Phone-ARM64.apk
+
+      - name: Upload ARM64 APK & Verification Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: Virtual-Smartphone-ARM64-QEMU9.1
+          path: |
+            output_apks/Virtual-Phone-ARM64.apk
+            qemu-build-verification.txt
+            apk-contents.txt

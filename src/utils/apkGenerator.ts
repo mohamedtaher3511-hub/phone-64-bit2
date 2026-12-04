@@ -1,0 +1,1228 @@
+import JSZip from 'jszip';
+import { VmConfig } from '../types/vm';
+
+export function generateVirtualPhoneAndroidProject(config: VmConfig): Record<string, string> {
+  const packageName = 'com.droidforge.virtualphone';
+  const packagePath = 'com/droidforge/virtualphone';
+  const appName = 'DroidForge Pro Virtual Smartphone';
+
+  return {
+    'settings.gradle.kts': `pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "DroidForgeVirtualPhone"
+include(":app")
+`,
+
+    'build.gradle.kts': `plugins {
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.kotlin.android) apply false
+    alias(libs.plugins.kotlin.compose) apply false
+}
+`,
+
+    'gradle/libs.versions.toml': `[versions]
+agp = "8.7.2"
+kotlin = "2.0.21"
+coreKtx = "1.15.0"
+lifecycleRuntimeKtx = "2.8.7"
+activityCompose = "1.9.3"
+composeBom = "2024.11.00"
+
+[libraries]
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycleRuntimeKtx" }
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
+androidx-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+androidx-material3 = { group = "androidx.compose.material3", name = "material3" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+`,
+
+    'gradle.properties': `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+`,
+
+    'app/build.gradle.kts': `plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+}
+
+val requireQemuBinary = (project.findProperty("REQUIRE_QEMU_BINARY") as? String) ?: "OFF"
+
+android {
+    namespace = "${packageName}"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "${packageName}"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0.0"
+
+        ndk {
+            abiFilters.add("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+                arguments += "-DANDROID_STL=c++_shared"
+                arguments += "-DREQUIRE_QEMU_BINARY=$requireQemuBinary"
+            }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+    }
+}
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.activity.compose)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.ui)
+    implementation(libs.androidx.ui.graphics)
+    implementation(libs.androidx.ui.tooling-preview)
+    implementation(libs.androidx.material3)
+}
+`,
+
+    'app/src/main/cpp/CMakeLists.txt': `cmake_minimum_required(VERSION 3.22.1)
+project("qemu_native_bridge")
+
+option(REQUIRE_QEMU_BINARY "Require compiled libqemu-system-aarch64.so in jniLibs" OFF)
+
+set(QEMU_PREBUILT_BIN "\${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/\${ANDROID_ABI}/libqemu-system-aarch64.so")
+
+if(EXISTS "\${QEMU_PREBUILT_BIN}")
+    message(STATUS "Found compiled QEMU binary for \${ANDROID_ABI}: \${QEMU_PREBUILT_BIN}")
+    add_library(qemu_system_aarch64 SHARED IMPORTED)
+    set_target_properties(qemu_system_aarch64 PROPERTIES IMPORTED_LOCATION "\${QEMU_PREBUILT_BIN}")
+elseif(REQUIRE_QEMU_BINARY)
+    message(FATAL_ERROR "Missing compiled QEMU 9.1 binary for \${ANDROID_ABI} at \${QEMU_PREBUILT_BIN}. Run scripts/build-qemu-android.sh before building the APK.")
+else()
+    message(WARNING "libqemu-system-aarch64.so not yet present at \${QEMU_PREBUILT_BIN}; run scripts/build-qemu-android.sh or CI workflow before packaging release APK.")
+endif()
+
+add_library(
+        qemu_native_bridge
+        SHARED
+        qemu-jni.cpp
+)
+
+target_compile_options(qemu_native_bridge PRIVATE -Wall -Wextra -Werror=return-type)
+
+find_library(
+        log-lib
+        log
+)
+
+target_link_libraries(
+        qemu_native_bridge
+        \${log-lib}
+)
+`,
+
+    'app/src/main/cpp/qemu-jni.cpp': `#include <jni.h>
+#include <android/log.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <signal.h>
+#include <string>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+#define LOG_TAG "QemuNativeBridge"
+#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+std::mutex g_proc_mutex;
+pid_t g_qemu_pid = -1;
+int g_stdin_fd = -1;
+int g_stdout_fd = -1;
+int g_stderr_fd = -1;
+int g_last_exit_code = -1;
+bool g_has_exited = false;
+
+void close_fd_safe(int& fd) {
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
+void close_all_pipes_locked() {
+    close_fd_safe(g_stdin_fd);
+    close_fd_safe(g_stdout_fd);
+    close_fd_safe(g_stderr_fd);
+}
+
+void set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+int decode_wait_status(int status) {
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
+}
+} // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeFileExistsExecutable(
+        JNIEnv* env,
+        jobject /* this */,
+        jstring path) {
+    if (!path) return JNI_FALSE;
+    const char* nativePath = env->GetStringUTFChars(path, nullptr);
+    bool ok = (nativePath != nullptr) && (access(nativePath, F_OK | X_OK) == 0);
+    if (nativePath) env->ReleaseStringUTFChars(path, nativePath);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStartQemu(
+        JNIEnv* env,
+        jobject /* this */,
+        jstring qemuPath,
+        jobjectArray argsArray) {
+    if (!qemuPath) {
+        ALOGE("nativeStartQemu: qemuPath is null");
+        return -1;
+    }
+
+    const char* rawPath = env->GetStringUTFChars(qemuPath, nullptr);
+    if (!rawPath) return -1;
+    std::string exePath(rawPath);
+    env->ReleaseStringUTFChars(qemuPath, rawPath);
+
+    if (access(exePath.c_str(), F_OK) != 0) {
+        ALOGE("QEMU binary not found at: %s (errno=%d: %s)", exePath.c_str(), errno, strerror(errno));
+        return -2;
+    }
+    if (access(exePath.c_str(), X_OK) != 0) {
+        ALOGE("QEMU binary is not executable at: %s (errno=%d: %s)", exePath.c_str(), errno, strerror(errno));
+        return -3;
+    }
+
+    std::vector<std::string> argStorage;
+    argStorage.push_back(exePath);
+
+    if (argsArray != nullptr) {
+        jsize argCount = env->GetArrayLength(argsArray);
+        argStorage.reserve(static_cast<size_t>(argCount) + 1);
+        for (jsize i = 0; i < argCount; ++i) {
+            auto jArg = static_cast<jstring>(env->GetObjectArrayElement(argsArray, i));
+            if (jArg != nullptr) {
+                const char* cArg = env->GetStringUTFChars(jArg, nullptr);
+                if (cArg != nullptr) {
+                    argStorage.emplace_back(cArg);
+                    env->ReleaseStringUTFChars(jArg, cArg);
+                }
+                env->DeleteLocalRef(jArg);
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_proc_mutex);
+    if (g_qemu_pid > 0) {
+        int st = 0;
+        pid_t w = waitpid(g_qemu_pid, &st, WNOHANG);
+        if (w == 0) {
+            ALOGE("Refusing to start: QEMU already running with pid=%d", g_qemu_pid);
+            return -4;
+        }
+        g_qemu_pid = -1;
+        close_all_pipes_locked();
+    }
+
+    int stdinPipe[2] = {-1, -1};
+    int stdoutPipe[2] = {-1, -1};
+    int stderrPipe[2] = {-1, -1};
+
+    if (pipe(stdinPipe) != 0 || pipe(stdoutPipe) != 0 || pipe(stderrPipe) != 0) {
+        ALOGE("Failed to create pipes: %s", strerror(errno));
+        close_fd_safe(stdinPipe[0]); close_fd_safe(stdinPipe[1]);
+        close_fd_safe(stdoutPipe[0]); close_fd_safe(stdoutPipe[1]);
+        close_fd_safe(stderrPipe[0]); close_fd_safe(stderrPipe[1]);
+        return -5;
+    }
+
+    std::vector<char*> argv;
+    argv.reserve(argStorage.size() + 1);
+    for (auto& s : argStorage) {
+        argv.push_back(const_cast<char*>(s.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    ALOGI("Spawning QEMU binary: %s with %zu args", exePath.c_str(), argStorage.size() - 1);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        ALOGE("fork() failed: %s", strerror(errno));
+        close_fd_safe(stdinPipe[0]); close_fd_safe(stdinPipe[1]);
+        close_fd_safe(stdoutPipe[0]); close_fd_safe(stdoutPipe[1]);
+        close_fd_safe(stderrPipe[0]); close_fd_safe(stderrPipe[1]);
+        return -6;
+    }
+
+    if (pid == 0) {
+        dup2(stdinPipe[0], STDIN_FILENO);
+        dup2(stdoutPipe[1], STDOUT_FILENO);
+        dup2(stderrPipe[1], STDERR_FILENO);
+
+        close(stdinPipe[0]);
+        close(stdinPipe[1]);
+        close(stdoutPipe[0]);
+        close(stdoutPipe[1]);
+        close(stderrPipe[0]);
+        close(stderrPipe[1]);
+
+        execv(exePath.c_str(), argv.data());
+        ALOGE("execv(%s) failed: errno=%d (%s)", exePath.c_str(), errno, strerror(errno));
+        _exit(127);
+    }
+
+    close_fd_safe(stdinPipe[0]);
+    close_fd_safe(stdoutPipe[1]);
+    close_fd_safe(stderrPipe[1]);
+
+    set_nonblocking(stdoutPipe[0]);
+    set_nonblocking(stderrPipe[0]);
+
+    g_qemu_pid = pid;
+    g_stdin_fd = stdinPipe[1];
+    g_stdout_fd = stdoutPipe[0];
+    g_stderr_fd = stderrPipe[0];
+    g_last_exit_code = -1;
+    g_has_exited = false;
+
+    ALOGI("QEMU child process spawned with real pid=%d", pid);
+    return static_cast<jint>(pid);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeIsProcessAlive(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jint pid) {
+    if (pid <= 0) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_proc_mutex);
+
+    int status = 0;
+    pid_t result = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    if (result == 0) {
+        return JNI_TRUE;
+    }
+    if (result == static_cast<pid_t>(pid)) {
+        g_last_exit_code = decode_wait_status(status);
+        g_has_exited = true;
+        if (g_qemu_pid == pid) {
+            g_qemu_pid = -1;
+        }
+        ALOGI("QEMU pid=%d exited with code=%d", pid, g_last_exit_code);
+        return JNI_FALSE;
+    }
+    if (errno == ECHILD) {
+        return (kill(static_cast<pid_t>(pid), 0) == 0) ? JNI_TRUE : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeGetLastExitCode(
+        JNIEnv* /* env */,
+        jobject /* this */) {
+    std::lock_guard<std::mutex> lock(g_proc_mutex);
+    return static_cast<jint>(g_last_exit_code);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeReadOutput(
+        JNIEnv* env,
+        jobject /* this */,
+        jboolean readStderr) {
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_proc_mutex);
+        fd = readStderr ? g_stderr_fd : g_stdout_fd;
+    }
+    if (fd < 0) return nullptr;
+
+    char buffer[4096];
+    std::string collected;
+    while (true) {
+        ssize_t n = read(fd, buffer, sizeof(buffer));
+        if (n > 0) {
+            collected.append(buffer, static_cast<size_t>(n));
+            if (collected.size() >= 32768) break;
+        } else if (n == 0) {
+            std::lock_guard<std::mutex> lock(g_proc_mutex);
+            if (readStderr) close_fd_safe(g_stderr_fd);
+            else close_fd_safe(g_stdout_fd);
+            break;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            break;
+        }
+    }
+
+    if (collected.empty()) {
+        return env->NewStringUTF("");
+    }
+    return env->NewStringUTF(collected.c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeWriteStdin(
+        JNIEnv* env,
+        jobject /* this */,
+        jstring input) {
+    if (!input) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_proc_mutex);
+    if (g_stdin_fd < 0) return JNI_FALSE;
+
+    const char* utf = env->GetStringUTFChars(input, nullptr);
+    if (!utf) return JNI_FALSE;
+
+    size_t len = strlen(utf);
+    size_t written = 0;
+    bool ok = true;
+    while (written < len) {
+        ssize_t n = write(g_stdin_fd, utf + written, len - written);
+        if (n <= 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    env->ReleaseStringUTFChars(input, utf);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStopQemu(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jint pid,
+        jboolean forceKill) {
+    if (pid <= 0) return -1;
+    pid_t target = static_cast<pid_t>(pid);
+
+    int sig = forceKill ? SIGKILL : SIGTERM;
+    if (kill(target, sig) != 0 && errno != ESRCH) {
+        ALOGE("kill(%d, %d) failed: %s", pid, sig, strerror(errno));
+    }
+
+    int status = 0;
+    pid_t reaped = 0;
+    for (int i = 0; i < 20; ++i) {
+        reaped = waitpid(target, &status, WNOHANG);
+        if (reaped != 0) break;
+        usleep(100000);
+    }
+
+    if (reaped == 0) {
+        ALOGI("QEMU pid=%d did not exit after SIGTERM, sending SIGKILL", pid);
+        kill(target, SIGKILL);
+        reaped = waitpid(target, &status, 0);
+    }
+
+    int exitCode = (reaped == target) ? decode_wait_status(status) : 0;
+
+    std::lock_guard<std::mutex> lock(g_proc_mutex);
+    if (g_qemu_pid == target) {
+        g_qemu_pid = -1;
+    }
+    g_last_exit_code = exitCode;
+    g_has_exited = true;
+    close_all_pipes_locked();
+
+    ALOGI("Stopped QEMU pid=%d, final exitCode=%d", pid, exitCode);
+    return static_cast<jint>(exitCode);
+}
+`,
+
+    [`app/src/main/java/${packagePath}/vm/GuestVmEngine.kt`]: `package ${packageName}.vm
+
+import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.util.Log
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class VmLaunchConfig(
+    val name: String = "${config.name}",
+    val cpuCores: Int = ${config.cpuCores},
+    val ramMb: Int = ${config.ramMb},
+    val diskPath: String,
+    val diskFormat: String = "qcow2",
+    val kernelPath: String? = null,
+    val initrdPath: String? = null,
+    val kernelAppend: String = "console=ttyAMA0 root=/dev/vda1 rw",
+    val biosPath: String? = null,
+    val enableNetworking: Boolean = ${config.enableNetworking},
+    val useKvmIfAvailable: Boolean = ${config.accelerator === 'kvm'}
+)
+
+interface VmEventListener {
+    fun onOutput(line: String, isError: Boolean)
+    fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
+}
+
+class GuestVmEngine(private val context: Context) {
+    companion object {
+        private const val TAG = "GuestVmEngine"
+
+        init {
+            System.loadLibrary("qemu_native_bridge")
+        }
+    }
+
+    private external fun nativeFileExistsExecutable(path: String): Boolean
+    private external fun nativeStartQemu(qemuPath: String, args: Array<String>): Int
+    private external fun nativeIsProcessAlive(pid: Int): Boolean
+    private external fun nativeGetLastExitCode(): Int
+    private external fun nativeReadOutput(readStderr: Boolean): String?
+    private external fun nativeWriteStdin(input: String): Boolean
+    private external fun nativeStopQemu(pid: Int, forceKill: Boolean): Int
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val monitoring = AtomicBoolean(false)
+
+    @Volatile
+    var currentPid: Int = -1
+        private set
+
+    fun getNativeQemuBinaryPath(): String {
+        return File(context.applicationInfo.nativeLibraryDir, "libqemu-system-aarch64.so").absolutePath
+    }
+
+    fun getNativeQemuImgPath(): String {
+        return File(context.applicationInfo.nativeLibraryDir, "libqemu-img.so").absolutePath
+    }
+
+    fun getQmpSocketPath(): String {
+        return File(context.cacheDir, "droidforge-qmp.sock").absolutePath
+    }
+
+    fun isQemuBinaryInstalled(): Boolean {
+        return nativeFileExistsExecutable(getNativeQemuBinaryPath())
+    }
+
+    fun buildQemuArguments(config: VmLaunchConfig): Array<String> {
+        val args = mutableListOf<String>()
+        val kvmDevice = File("/dev/kvm")
+        val useKvm = config.useKvmIfAvailable && kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
+
+        args += listOf("-name", config.name)
+        args += listOf("-machine", "virt,gic-version=3")
+        if (useKvm) {
+            args += listOf("-accel", "kvm")
+            args += listOf("-cpu", "host")
+        } else {
+            args += listOf("-accel", "tcg,thread=multi")
+            args += listOf("-cpu", "cortex-a57")
+        }
+
+        args += listOf("-smp", config.cpuCores.coerceIn(1, 8).toString())
+        args += listOf("-m", "\${config.ramMb.coerceAtLeast(256)}M")
+        args += listOf("-nographic")
+        args += listOf("-serial", "stdio")
+        args += listOf("-qmp", "unix:\${getQmpSocketPath()},server=on,wait=off")
+
+        if (!config.biosPath.isNullOrBlank() && File(config.biosPath).exists()) {
+            args += listOf("-bios", config.biosPath)
+        }
+
+        if (!config.kernelPath.isNullOrBlank() && File(config.kernelPath).exists()) {
+            args += listOf("-kernel", config.kernelPath)
+            if (!config.initrdPath.isNullOrBlank() && File(config.initrdPath).exists()) {
+                args += listOf("-initrd", config.initrdPath)
+            }
+            if (config.kernelAppend.isNotBlank()) {
+                args += listOf("-append", config.kernelAppend)
+            }
+        }
+
+        args += listOf(
+            "-drive", "if=none,id=hd0,file=\${config.diskPath},format=\${config.diskFormat}",
+            "-device", "virtio-blk-pci,drive=hd0"
+        )
+
+        if (config.enableNetworking) {
+            args += listOf(
+                "-netdev", "user,id=net0",
+                "-device", "virtio-net-pci,netdev=net0"
+            )
+        }
+
+        return args.toTypedArray()
+    }
+
+    fun startVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
+        val qemuBin = getNativeQemuBinaryPath()
+        if (!nativeFileExistsExecutable(qemuBin)) {
+            listener.onOutput("ERROR: Compiled QEMU binary missing or non-executable at \$qemuBin", true)
+            listener.onStateChanged(false, -1, -2)
+            return -2
+        }
+
+        val diskFile = File(config.diskPath)
+        if (!diskFile.exists()) {
+            listener.onOutput("ERROR: Guest disk image not found at \${config.diskPath}", true)
+            listener.onStateChanged(false, -1, -10)
+            return -10
+        }
+
+        val qmpSocket = File(getQmpSocketPath())
+        if (qmpSocket.exists()) qmpSocket.delete()
+
+        val args = buildQemuArguments(config)
+        Log.i(TAG, "Starting \$qemuBin \${args.joinToString(" ")}")
+        listener.onOutput("Exec: \$qemuBin \${args.joinToString(" ")}", false)
+
+        val pid = nativeStartQemu(qemuBin, args)
+        if (pid <= 0) {
+            listener.onOutput("ERROR: nativeStartQemu failed with code \$pid", true)
+            listener.onStateChanged(false, -1, pid)
+            return pid
+        }
+
+        currentPid = pid
+        if (nativeIsProcessAlive(pid)) {
+            listener.onStateChanged(true, pid, null)
+            startProcessMonitor(pid, listener)
+        } else {
+            val exitCode = nativeGetLastExitCode()
+            currentPid = -1
+            listener.onOutput("ERROR: QEMU exited immediately with code \$exitCode", true)
+            listener.onStateChanged(false, -1, exitCode)
+            return -1
+        }
+        return pid
+    }
+
+    private fun startProcessMonitor(pid: Int, listener: VmEventListener) {
+        monitoring.set(true)
+        ioExecutor.execute {
+            try {
+                while (monitoring.get()) {
+                    val outChunk = nativeReadOutput(false)
+                    if (!outChunk.isNullOrEmpty()) {
+                        outChunk.lineSequence().filter { it.isNotEmpty() }.forEach {
+                            listener.onOutput(it, false)
+                        }
+                    }
+
+                    val errChunk = nativeReadOutput(true)
+                    if (!errChunk.isNullOrEmpty()) {
+                        errChunk.lineSequence().filter { it.isNotEmpty() }.forEach {
+                            listener.onOutput(it, true)
+                        }
+                    }
+
+                    if (!nativeIsProcessAlive(pid)) {
+                        val exitCode = nativeGetLastExitCode()
+                        currentPid = -1
+                        monitoring.set(false)
+                        listener.onOutput("QEMU process pid=\$pid terminated (exit=\$exitCode)", exitCode != 0)
+                        listener.onStateChanged(false, -1, exitCode)
+                        break
+                    }
+                    Thread.sleep(60)
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Monitor loop error", t)
+                monitoring.set(false)
+            }
+        }
+    }
+
+    fun isRunning(): Boolean {
+        val pid = currentPid
+        return pid > 0 && nativeIsProcessAlive(pid)
+    }
+
+    fun sendSerialCommand(command: String): Boolean {
+        if (!isRunning()) return false
+        return nativeWriteStdin(if (command.endsWith("\\n")) command else "\$command\\n")
+    }
+
+    fun sendQmpCommand(executeCommand: String): String {
+        val sockPath = getQmpSocketPath()
+        if (!File(sockPath).exists()) {
+            return "{\\"error\\":\\"QMP socket not created\\"}"
+        }
+        return try {
+            LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+                socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                val reader = BufferedReader(InputStreamReader(socket.inputStream))
+                val writer = socket.outputStream.bufferedWriter()
+                val greeting = reader.readLine()
+                writer.write("{\\"execute\\":\\"qmp_capabilities\\"}\\n")
+                writer.flush()
+                reader.readLine()
+                writer.write("{\\"execute\\":\\"\$executeCommand\\"}\\n")
+                writer.flush()
+                val response = reader.readLine() ?: ""
+                "greeting=\$greeting | response=\$response"
+            }
+        } catch (e: Exception) {
+            "{\\"error\\":\\"\${e.message}\\"}"
+        }
+    }
+
+    fun stopVirtualMachine(force: Boolean = false, listener: VmEventListener? = null): Int {
+        val pid = currentPid
+        if (pid <= 0) return 0
+        monitoring.set(false)
+        val exitCode = nativeStopQemu(pid, force)
+        currentPid = -1
+        listener?.onStateChanged(false, -1, exitCode)
+        return exitCode
+    }
+
+    fun restartVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
+        stopVirtualMachine(force = false, listener = listener)
+        return startVirtualMachine(config, listener)
+    }
+}
+`,
+
+    'app/src/main/AndroidManifest.xml': `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <application
+        android:allowBackup="true"
+        android:extractNativeLibs="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.VirtualPhone">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.VirtualPhone">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+`,
+
+    'app/src/main/res/values/strings.xml': `<resources>
+    <string name="app_name">${appName}</string>
+</resources>
+`,
+
+    'app/src/main/res/values/themes.xml': `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VirtualPhone" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
+`,
+
+    [`app/src/main/java/${packagePath}/MainActivity.kt`]: `package ${packageName}
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import ${packageName}.vm.GuestVmEngine
+import ${packageName}.vm.VmEventListener
+import ${packageName}.vm.VmLaunchConfig
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+    private lateinit var vmEngine: GuestVmEngine
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        vmEngine = GuestVmEngine(applicationContext)
+        enableEdgeToEdge()
+
+        setContent {
+            MaterialTheme {
+                var isRunning by remember { mutableStateOf(false) }
+                var activePid by remember { mutableIntStateOf(-1) }
+                var uartInput by remember { mutableStateOf("") }
+                val logs = remember { mutableStateListOf<String>() }
+                val qemuInstalled = remember { vmEngine.isQemuBinaryInstalled() }
+
+                val diskPath = File(filesDir, "ubuntu-24.04-arm64.qcow2").absolutePath
+                val kernelPath = File(filesDir, "vmlinuz-arm64").absolutePath
+                val initrdPath = File(filesDir, "initrd-arm64").absolutePath
+                val biosPath = File(filesDir, "edk2-aarch64-code.fd").absolutePath
+
+                val listener = remember {
+                    object : VmEventListener {
+                        override fun onOutput(line: String, isError: Boolean) {
+                            runOnUiThread {
+                                logs.add(0, if (isError) "[ERR] \$line" else line)
+                                if (logs.size > 300) logs.removeAt(logs.lastIndex)
+                            }
+                        }
+
+                        override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {
+                            runOnUiThread {
+                                isRunning = running
+                                activePid = pid
+                                if (!running && exitCode != null) {
+                                    logs.add(0, "[QEMU] State -> STOPPED (exitCode=\$exitCode)")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.padding(16.dp).fillMaxSize()) {
+                        Text("DroidForge Pro — Native QEMU 9.1", style = MaterialTheme.typography.titleLarge)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Binary (\${vmEngine.getNativeQemuBinaryPath()}): \${if (qemuInstalled) "READY" else "MISSING"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = "Process: \${if (isRunning) "RUNNING (PID \$activePid)" else "STOPPED"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                enabled = !isRunning,
+                                onClick = {
+                                    vmEngine.startVirtualMachine(
+                                        VmLaunchConfig(
+                                            diskPath = diskPath,
+                                            kernelPath = if (File(kernelPath).exists()) kernelPath else null,
+                                            initrdPath = if (File(initrdPath).exists()) initrdPath else null,
+                                            biosPath = if (File(biosPath).exists()) biosPath else null
+                                        ),
+                                        listener
+                                    )
+                                }
+                            ) {
+                                Text("Start VM")
+                            }
+                            Button(
+                                enabled = isRunning,
+                                onClick = { vmEngine.stopVirtualMachine(listener = listener) }
+                            ) {
+                                Text("Stop VM")
+                            }
+                            OutlinedButton(
+                                enabled = isRunning,
+                                onClick = {
+                                    val status = vmEngine.sendQmpCommand("query-status")
+                                    logs.add(0, "[QMP] \$status")
+                                }
+                            ) {
+                                Text("QMP Status")
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = uartInput,
+                                onValueChange = { uartInput = it },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("UART Command") },
+                                singleLine = true
+                            )
+                            Button(
+                                enabled = isRunning && uartInput.isNotBlank(),
+                                onClick = {
+                                    vmEngine.sendSerialCommand(uartInput)
+                                    uartInput = ""
+                                }
+                            ) {
+                                Text("Send")
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            items(logs) { line ->
+                                Text(
+                                    text = line,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        vmEngine.stopVirtualMachine(force = true)
+    }
+}
+`,
+
+    'scripts/build-qemu-android.sh': `#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")/.." && pwd)"
+ANDROID_DIR="\${1:-$ROOT_DIR}"
+BUILD_DIR="\${BUILD_DIR:-$ROOT_DIR/.qemu-build-arm64}"
+SYSROOT="$BUILD_DIR/sysroot"
+SRC_DIR="$BUILD_DIR/src"
+JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a"
+ASSETS_QEMU_DIR="$ANDROID_DIR/app/src/main/assets/qemu"
+
+QEMU_VERSION="9.1.0"
+QEMU_URL="https://download.qemu.org/qemu-\${QEMU_VERSION}.tar.xz"
+ZLIB_VERSION="1.3.1"
+LIBFFI_VERSION="3.4.6"
+PCRE2_VERSION="10.44"
+GLIB_VERSION="2.80.5"
+PIXMAN_VERSION="0.43.4"
+LIBSLIRP_VERSION="4.8.0"
+
+API_LEVEL="\${ANDROID_API_LEVEL:-29}"
+JOBS="\${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+
+if [[ -z "\${ANDROID_NDK_HOME:-}" ]]; then
+  if [[ -n "\${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
+    ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+  fi
+fi
+
+TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+export CC="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang"
+export CXX="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang++"
+export AR="$TOOLCHAIN/bin/llvm-ar"
+export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+export STRIP="$TOOLCHAIN/bin/llvm-strip"
+export NM="$TOOLCHAIN/bin/llvm-nm"
+export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
+export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+export CFLAGS="-O2 -fPIC -D__ANDROID_API__=\${API_LEVEL} -I$SYSROOT/include"
+export CXXFLAGS="$CFLAGS"
+export LDFLAGS="-L$SYSROOT/lib"
+
+mkdir -p "$BUILD_DIR" "$SYSROOT/lib/pkgconfig" "$SRC_DIR" "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
+
+CROSS_FILE="$BUILD_DIR/android-aarch64-cross.txt"
+cat > "$CROSS_FILE" <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = '$AR'
+strip = '$STRIP'
+nm = '$NM'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_args = ['-O2', '-fPIC', '-D__ANDROID_API__=\${API_LEVEL}', '-I$SYSROOT/include']
+cpp_args = ['-O2', '-fPIC', '-D__ANDROID_API__=\${API_LEVEL}', '-I$SYSROOT/include']
+c_link_args = ['-L$SYSROOT/lib']
+cpp_link_args = ['-L$SYSROOT/lib']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8-a'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+have_c99_snprintf = true
+have_c99_vsnprintf = true
+have_unix98_printf = true
+strtod_works = true
+va_copy = true
+can_working_pthread_mutex_timedlock_default = true
+have_threads = 'posix'
+EOF
+
+download_and_extract() {
+  local name="$1"
+  local url="$2"
+  local archive="$BUILD_DIR/$(basename "$url")"
+  if [[ ! -d "$SRC_DIR/$name" ]]; then
+    if [[ ! -f "$archive" ]]; then
+      curl -fSL --retry 3 -o "$archive" "$url"
+    fi
+    mkdir -p "$SRC_DIR/$name"
+    tar -xf "$archive" -C "$SRC_DIR/$name" --strip-components=1
+  fi
+}
+
+if [[ ! -f "$SYSROOT/lib/libz.a" ]]; then
+  download_and_extract "zlib" "https://github.com/madler/zlib/releases/download/v\${ZLIB_VERSION}/zlib-\${ZLIB_VERSION}.tar.gz"
+  pushd "$SRC_DIR/zlib" >/dev/null
+  CHOST=aarch64-linux-android ./configure --prefix="$SYSROOT" --static
+  make -j"$JOBS" && make install
+  popd >/dev/null
+fi
+
+if [[ ! -f "$SYSROOT/lib/libffi.a" ]]; then
+  download_and_extract "libffi" "https://github.com/libffi/libffi/releases/download/v\${LIBFFI_VERSION}/libffi-\${LIBFFI_VERSION}.tar.gz"
+  pushd "$SRC_DIR/libffi" >/dev/null
+  ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --enable-static --disable-shared --disable-docs
+  make -j"$JOBS" && make install
+  popd >/dev/null
+fi
+
+if [[ ! -f "$SYSROOT/lib/libpcre2-8.a" ]]; then
+  download_and_extract "pcre2" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-\${PCRE2_VERSION}/pcre2-\${PCRE2_VERSION}.tar.gz"
+  pushd "$SRC_DIR/pcre2" >/dev/null
+  ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --enable-static --disable-shared --enable-pcre2-8 --disable-pcre2grep-jit
+  make -j"$JOBS" && make install
+  popd >/dev/null
+fi
+
+if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
+  download_and_extract "glib" "https://download.gnome.org/sources/glib/2.80/glib-\${GLIB_VERSION}.tar.xz"
+  meson setup "$BUILD_DIR/build-glib" "$SRC_DIR/glib" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --default-library=static -Dlibmount=disabled -Dselinux=disabled -Dtests=false -Dglib_debug=disabled -Dman-pages=disabled -Dnls=disabled
+  ninja -C "$BUILD_DIR/build-glib" -j"$JOBS"
+  meson install -C "$BUILD_DIR/build-glib"
+fi
+
+if [[ ! -f "$SYSROOT/lib/libpixman-1.a" ]]; then
+  download_and_extract "pixman" "https://www.cairographics.org/releases/pixman-\${PIXMAN_VERSION}.tar.gz"
+  meson setup "$BUILD_DIR/build-pixman" "$SRC_DIR/pixman" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --default-library=static -Dlibpng=disabled -Dtests=disabled -Dopenmp=disabled
+  ninja -C "$BUILD_DIR/build-pixman" -j"$JOBS"
+  meson install -C "$BUILD_DIR/build-pixman"
+fi
+
+if [[ ! -f "$SYSROOT/lib/libslirp.a" ]]; then
+  download_and_extract "libslirp" "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v\${LIBSLIRP_VERSION}/libslirp-v\${LIBSLIRP_VERSION}.tar.gz"
+  meson setup "$BUILD_DIR/build-slirp" "$SRC_DIR/libslirp" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --default-library=static
+  ninja -C "$BUILD_DIR/build-slirp" -j"$JOBS"
+  meson install -C "$BUILD_DIR/build-slirp"
+fi
+
+download_and_extract "qemu" "$QEMU_URL"
+QEMU_BUILD="$BUILD_DIR/build-qemu"
+mkdir -p "$QEMU_BUILD"
+pushd "$QEMU_BUILD" >/dev/null
+"$SRC_DIR/qemu/configure" \
+  --cross-prefix=aarch64-linux-android- \
+  --cc="$CC" --cxx="$CXX" --host-cc=gcc \
+  --prefix="$SYSROOT/qemu-out" \
+  --target-list=aarch64-softmmu \
+  --enable-tcg --enable-tools --enable-slirp --enable-fdt=internal \
+  --disable-kvm --disable-sdl --disable-gtk --disable-dbus-display --disable-curses --disable-brlapi --disable-guest-agent --disable-vhost-user --disable-docs --disable-werror \
+  --extra-cflags="-O2 -fPIE -D__ANDROID_API__=\${API_LEVEL} -I$SYSROOT/include" \
+  --extra-ldflags="-pie -L$SYSROOT/lib"
+ninja -j"$JOBS" qemu-system-aarch64 qemu-img
+popd >/dev/null
+
+cp "$QEMU_BUILD/qemu-system-aarch64" "$JNILIBS_DIR/libqemu-system-aarch64.so"
+cp "$QEMU_BUILD/qemu-img" "$JNILIBS_DIR/libqemu-img.so"
+"$STRIP" "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
+
+if [[ -f "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" ]]; then
+  bzip2 -dc "$SRC_DIR/qemu/pc-bios/edk2-aarch64-code.fd.bz2" > "$ASSETS_QEMU_DIR/edk2-aarch64-code.fd"
+fi
+
+file "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"
+readelf -h "$JNILIBS_DIR/libqemu-system-aarch64.so" | grep -E "Class:|Machine:|Type:"
+`,
+
+    '.github/workflows/build-apks.yml': `name: Build Native QEMU 9.1 ARM64 Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    name: Cross-Compile QEMU 9.1.0 (arm64-v8a) & Build APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \\
+            build-essential curl xz-utils bzip2 git pkg-config \\
+            meson ninja-build cmake python3 python3-pip python3-setuptools python3-tomli \\
+            flex bison autoconf automake libtool gettext texinfo binutils file unzip
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK & NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+
+      - name: Cross-compile official QEMU 9.1.0 for Android arm64-v8a
+        env:
+          ANDROID_NDK_HOME: \${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          chmod +x scripts/build-qemu-android.sh
+          bash scripts/build-qemu-android.sh . | tee qemu-build-verification.txt
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build & verify Android APK with embedded QEMU 9.1.0
+        env:
+          ANDROID_NDK_HOME: \${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          gradle wrapper --gradle-version 8.9
+          chmod +x gradlew
+          ./gradlew assembleDebug -PREQUIRE_QEMU_BINARY=ON
+
+      - name: Verify APK contents & ELF architecture
+        run: |
+          mkdir -p output_apks
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          unzip -l "$APK_PATH" | tee apk-contents.txt
+          grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" apk-contents.txt
+          grep -q "lib/arm64-v8a/libqemu_native_bridge.so" apk-contents.txt
+          cp "$APK_PATH" output_apks/Virtual-Phone-ARM64.apk
+
+      - name: Upload ARM64 APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Virtual-Smartphone-ARM64-QEMU9.1
+          path: |
+            output_apks/Virtual-Phone-ARM64.apk
+            qemu-build-verification.txt
+            apk-contents.txt
+`,
+
+    'README.md': `# DroidForge Pro — Native QEMU 9.1 ARM64 Virtual Smartphone
+
+Real Android NDK C++ JNI integration launching compiled QEMU 9.1.0 (\`libqemu-system-aarch64.so\`) from \`applicationInfo.nativeLibraryDir\`, with TCG software emulation, UART stdio pipe streaming, and QMP Unix socket control.
+
+## Supported ABI
+
+- **arm64-v8a (AArch64)**: Fully supported and compiled from official QEMU 9.1.0 sources in GitHub Actions.
+- **armeabi-v7a (ARM32)**: Not built because QEMU 9.1.0 does not support 64-bit \`aarch64-softmmu\` reliably on 32-bit Android hosts.
+
+## Build Real APK via GitHub Actions
+
+1. Push this project to GitHub.
+2. Open the **Actions** tab and run **Build Native QEMU 9.1 ARM64 Android APK**.
+3. Download **Virtual-Smartphone-ARM64-QEMU9.1** containing \`Virtual-Phone-ARM64.apk\` plus \`qemu-build-verification.txt\` and \`apk-contents.txt\`.
+`,
+  };
+}
+
+export async function downloadApkProjectZip(config: VmConfig) {
+  const files = generateVirtualPhoneAndroidProject(config);
+  const zip = new JSZip();
+  for (const [path, content] of Object.entries(files)) {
+    zip.file(path, content);
+  }
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = 'DroidForge-Native-QEMU-Android-Project.zip';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}

@@ -1,0 +1,6 @@
+{
+  "name": "DroidForge Pro — 64-bit ARM Virtual Smartphone Studio",
+  "description": "Professional 64-bit ARM virtual smartphone emulator, QEMU KVM/TCG hypervisor controller, guest OS image manager, and multi-arch APK build system.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
