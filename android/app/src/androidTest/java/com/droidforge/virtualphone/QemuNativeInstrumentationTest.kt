@@ -2,16 +2,20 @@ package com.droidforge.virtualphone
 
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.droidforge.virtualphone.vm.CloudInitSeedGenerator
 import com.droidforge.virtualphone.vm.DiskImageManager
 import com.droidforge.virtualphone.vm.DiskImportListener
 import com.droidforge.virtualphone.vm.DiskStatus
 import com.droidforge.virtualphone.vm.GuestVmEngine
 import com.droidforge.virtualphone.vm.QemuBinaryStatus
+import com.droidforge.virtualphone.vm.UbuntuDownloadManager
 import com.droidforge.virtualphone.vm.VmEventListener
 import com.droidforge.virtualphone.vm.VmLaunchConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -27,7 +31,7 @@ class QemuNativeInstrumentationTest {
 
     private fun extractBiosIfPresent(context: android.content.Context): String? {
         val dest = File(context.filesDir, "edk2-aarch64-code.fd")
-        if (!dest.exists()) {
+        if (!dest.exists() || dest.length() < 1024L * 1024L) {
             try {
                 context.assets.open("qemu/edk2-aarch64-code.fd").use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
@@ -36,7 +40,7 @@ class QemuNativeInstrumentationTest {
                 return null
             }
         }
-        return if (dest.exists()) dest.absolutePath else null
+        return if (dest.exists() && dest.length() >= 1024L * 1024L) dest.absolutePath else null
     }
 
     @Test
@@ -69,6 +73,69 @@ class QemuNativeInstrumentationTest {
         val validation = DiskImageManager(context).validateQcow2File(testDisk)
         assertTrue("qemu-img generated file must pass QCOW2 header validation: ${validation.errorMessage}", validation.valid)
         testDisk.delete()
+    }
+
+    @Test
+    fun verifyCanonicalSha256SumsParsingAndHashVerification() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dlManager = UbuntuDownloadManager(context)
+
+        val sampleSums = """
+            50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e *noble-server-cloudimg-arm64.img
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *noble-server-cloudimg-amd64.img
+        """.trimIndent()
+
+        val parsed = UbuntuDownloadManager.parseSha256FromSums(sampleSums)
+        assertEquals("50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e", parsed)
+        assertNull(UbuntuDownloadManager.parseSha256FromSums(sampleSums, "nonexistent.img"))
+
+        val tempSample = File(context.cacheDir, "sha256-test-sample.bin")
+        try {
+            tempSample.writeBytes("droidforge-qemu-9.1-arm64".toByteArray(Charsets.UTF_8))
+            val digest1 = dlManager.computeFileSha256(tempSample)
+            assertEquals(64, digest1.length)
+            assertEquals(digest1, dlManager.computeFileSha256(tempSample))
+
+            // Mutate 1 byte and verify hash detects corruption
+            tempSample.writeBytes("droidforge-qemu-9.1-arm32".toByteArray(Charsets.UTF_8))
+            val digest2 = dlManager.computeFileSha256(tempSample)
+            assertNotEquals(digest1, digest2)
+        } finally {
+            tempSample.delete()
+        }
+    }
+
+    @Test
+    fun verifyCloudInitSeedIsoGenerationAndCidataHeader() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val generator = CloudInitSeedGenerator(context)
+        val first = generator.ensureSeedIso()
+        val isoFile = File(first.isoPath)
+
+        assertTrue("Seed ISO must exist at ${first.isoPath}", isoFile.exists())
+        assertTrue("Seed ISO must pass CIDATA ISO-9660 + Joliet validation", CloudInitSeedGenerator.validateCidataIso(isoFile))
+        assertEquals("ubuntu", first.username)
+        assertTrue("Generated password must be >= 12 chars", first.password.length >= 12)
+
+        val rawBytes = isoFile.readBytes()
+        val utf16UserData = "user-data".toByteArray(Charsets.UTF_16BE)
+        val utf16MetaData = "meta-data".toByteArray(Charsets.UTF_16BE)
+        assertTrue("ISO Joliet directory must include user-data", containsSubarray(rawBytes, utf16UserData))
+        assertTrue("ISO Joliet directory must include meta-data", containsSubarray(rawBytes, utf16MetaData))
+
+        val second = generator.ensureSeedIso()
+        assertEquals("Password must persist across repeated calls", first.password, second.password)
+    }
+
+    private fun containsSubarray(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || haystack.size < needle.size) return false
+        outer@ for (i in 0..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
     }
 
     @Test
@@ -161,8 +228,10 @@ class QemuNativeInstrumentationTest {
         assertTrue("Failed to create test disk via qemu-img: $msg", created)
 
         val biosPath = extractBiosIfPresent(context)
+        val seedInfo = CloudInitSeedGenerator(context).ensureSeedIso()
         val capturedOutput = Collections.synchronizedList(mutableListOf<String>())
         val qmpReadyLatch = CountDownLatch(1)
+        val guestConfirmedLatch = CountDownLatch(1)
 
         val listener = object : VmEventListener {
             override fun onOutput(line: String, isError: Boolean) {
@@ -174,15 +243,22 @@ class QemuNativeInstrumentationTest {
                     qmpReadyLatch.countDown()
                 }
             }
+
+            override fun onGuestConfirmed(pid: Int, qmpSummary: String?) {
+                guestConfirmedLatch.countDown()
+            }
         }
 
         val args = engine.buildQemuArguments(
             VmLaunchConfig(
                 cpuCores = 2,
                 ramMb = 2048,
-                diskPath = testDisk.absolutePath
+                diskPath = testDisk.absolutePath,
+                seedIsoPath = seedInfo.isoPath
             )
         ).toList()
+        assertTrue("Args must attach primary virtio-blk drive", args.any { it.contains("drive=hd0,bootindex=1") })
+        assertTrue("Args must attach cloud-init CIDATA drive", args.any { it.contains("id=cidata") })
         if (engine.isHost64Bit()) {
             assertTrue("64-bit host should enable tcg,thread=multi", args.contains("tcg,thread=multi"))
             assertTrue("64-bit host should allow 2048M RAM", args.contains("2048M"))
@@ -197,6 +273,7 @@ class QemuNativeInstrumentationTest {
             ramMb = 512,
             diskPath = testDisk.absolutePath,
             biosPath = biosPath,
+            seedIsoPath = seedInfo.isoPath,
             enableNetworking = true,
             useKvmIfAvailable = false
         )
@@ -204,19 +281,14 @@ class QemuNativeInstrumentationTest {
         try {
             val pid1 = engine.startVirtualMachine(config, listener)
             assertTrue("Expected real QEMU pid > 0, got $pid1", pid1 > 0)
-            assertTrue("QEMU state latch should signal running", qmpReadyLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("QEMU state latch should signal starting", qmpReadyLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("QEMU monitor must confirm live QMP execution", guestConfirmedLatch.await(6, TimeUnit.SECONDS))
             assertTrue("nativeIsProcessAlive must report true for live QEMU process", engine.isRunning())
 
-            // Wait up to 5 seconds for QMP socket creation and real QMP greeting + response
-            val qmpSock = File(engine.getQmpSocketPath())
-            val deadline = System.currentTimeMillis() + 5000L
-            while (!qmpSock.exists() && System.currentTimeMillis() < deadline) {
-                Thread.sleep(100)
-            }
-            assertTrue("QMP Unix socket must exist at ${qmpSock.absolutePath}", qmpSock.exists())
-
             val qmpStatus = engine.sendQmpCommand("query-status")
-            assertTrue("Expected real QMP JSON response containing return/QMP, got: $qmpStatus",
+            assertNotNull(qmpStatus)
+            assertTrue(
+                "Expected real QMP JSON response containing return/QMP, got: $qmpStatus",
                 qmpStatus.contains("QMP") && qmpStatus.contains("\"return\"") && !qmpStatus.contains("\"error\"")
             )
 
@@ -243,25 +315,35 @@ class QemuNativeInstrumentationTest {
     fun verifyRealArm64GuestBootUnameMWhenImagesPresent() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val diskStatus = DiskImageManager(context).resolveActiveDisk()
+        val biosPath = extractBiosIfPresent(context)
         val kernelFile = File(context.filesDir, "vmlinuz-arm64")
         val initrdFile = File(context.filesDir, "initrd-arm64")
 
-        // Only executes full OS boot test when real guest kernel + rootfs are pushed/imported
+        // Executes full Ubuntu ARM64 boot whenever disk + (UEFI BIOS or kernel+initrd) are present
         assumeTrue(
-            "Skipping full Ubuntu guest boot test: import QCOW2 disk and push vmlinuz-arm64, initrd-arm64 to filesDir first",
-            diskStatus is DiskStatus.Ready && kernelFile.exists() && initrdFile.exists()
+            "Skipping full Ubuntu guest boot test: download or import QCOW2 disk and ensure edk2-aarch64-code.fd exists",
+            diskStatus is DiskStatus.Ready && (biosPath != null || (kernelFile.exists() && initrdFile.exists()))
         )
         val diskPath = (diskStatus as DiskStatus.Ready).path
+        val seedInfo = CloudInitSeedGenerator(context).ensureSeedIso()
 
         val engine = GuestVmEngine(context)
         val uartLines = Collections.synchronizedList(mutableListOf<String>())
+        val loginPromptLatch = CountDownLatch(1)
+        val passwordPromptLatch = CountDownLatch(1)
         val shellPromptLatch = CountDownLatch(1)
         val unameLatch = CountDownLatch(1)
 
         val listener = object : VmEventListener {
             override fun onOutput(line: String, isError: Boolean) {
                 uartLines.add(line)
-                if (line.contains("login:") || line.contains("# ") || line.contains("$ ")) {
+                if (line.contains("login:")) {
+                    loginPromptLatch.countDown()
+                }
+                if (line.contains("Password:")) {
+                    passwordPromptLatch.countDown()
+                }
+                if (line.contains("# ") || line.contains("$ ") || line.contains(":~$")) {
                     shellPromptLatch.countDown()
                 }
                 if (line.trim() == "aarch64") {
@@ -275,15 +357,27 @@ class QemuNativeInstrumentationTest {
         try {
             val pid = engine.startVirtualMachine(
                 VmLaunchConfig(
+                    cpuCores = if (engine.isHost64Bit()) 4 else 2,
+                    ramMb = if (engine.isHost64Bit()) 2048 else 768,
                     diskPath = diskPath,
-                    kernelPath = kernelFile.absolutePath,
-                    initrdPath = initrdFile.absolutePath,
-                    biosPath = extractBiosIfPresent(context)
+                    kernelPath = if (kernelFile.exists()) kernelFile.absolutePath else null,
+                    initrdPath = if (initrdFile.exists()) initrdFile.absolutePath else null,
+                    biosPath = biosPath,
+                    seedIsoPath = seedInfo.isoPath
                 ),
                 listener
             )
             assertTrue("Guest boot requires pid > 0", pid > 0)
-            assertTrue("Timed out waiting for UART shell/login prompt", shellPromptLatch.await(180, TimeUnit.SECONDS))
+
+            val sawLoginOrShell = loginPromptLatch.await(240, TimeUnit.SECONDS) || shellPromptLatch.getCount() == 0L
+            assertTrue("Timed out waiting for Ubuntu UART login/shell prompt", sawLoginOrShell)
+
+            if (shellPromptLatch.getCount() > 0L) {
+                assertTrue("Failed sending cloud-init username over UART", engine.sendSerialCommand(seedInfo.username))
+                assertTrue("Timed out waiting for UART Password prompt", passwordPromptLatch.await(20, TimeUnit.SECONDS))
+                assertTrue("Failed sending cloud-init password over UART", engine.sendSerialCommand(seedInfo.password))
+                assertTrue("Timed out waiting for authenticated Ubuntu bash prompt", shellPromptLatch.await(30, TimeUnit.SECONDS))
+            }
 
             assertTrue("Failed to send uname -m over UART stdin", engine.sendSerialCommand("uname -m"))
             assertTrue("Expected guest uname -m UART output to contain aarch64", unameLatch.await(15, TimeUnit.SECONDS))

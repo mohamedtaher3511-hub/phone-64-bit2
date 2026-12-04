@@ -16,11 +16,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.droidforge.virtualphone.vm.CloudInitSeedGenerator
 import com.droidforge.virtualphone.vm.DiskImageManager
 import com.droidforge.virtualphone.vm.DiskImportListener
 import com.droidforge.virtualphone.vm.DiskStatus
+import com.droidforge.virtualphone.vm.DownloadPhase
+import com.droidforge.virtualphone.vm.DownloadProgress
 import com.droidforge.virtualphone.vm.GuestVmEngine
+import com.droidforge.virtualphone.vm.PendingDownloadState
 import com.droidforge.virtualphone.vm.QemuBinaryStatus
+import com.droidforge.virtualphone.vm.UbuntuDownloadListener
+import com.droidforge.virtualphone.vm.UbuntuDownloadManager
+import com.droidforge.virtualphone.vm.UbuntuDownloadOutcome
 import com.droidforge.virtualphone.vm.VmEventListener
 import com.droidforge.virtualphone.vm.VmLaunchConfig
 import java.io.File
@@ -30,32 +37,48 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : ComponentActivity() {
     private lateinit var vmEngine: GuestVmEngine
     private lateinit var diskManager: DiskImageManager
+    private lateinit var downloadManager: UbuntuDownloadManager
+    private lateinit var cloudInitGenerator: CloudInitSeedGenerator
     private val workerExecutor = Executors.newCachedThreadPool()
     private val importCancelled = AtomicBoolean(false)
+    private val downloadPauseRequested = AtomicBoolean(false)
+    private val downloadCancelRequested = AtomicBoolean(false)
 
-    private fun extractAssetIfNeeded(assetPath: String, destFile: File) {
-        if (destFile.exists()) return
+    private fun extractAssetIfNeeded(assetPath: String, destFile: File, minExpectedBytes: Long = 1024L * 1024L) {
+        if (destFile.exists() && destFile.length() >= minExpectedBytes) return
+        val tmpFile = File(destFile.parentFile, "${destFile.name}.tmp")
         try {
             assets.open(assetPath).use { input ->
-                destFile.outputStream().use { output ->
+                tmpFile.outputStream().use { output ->
                     input.copyTo(output)
+                    output.flush()
                 }
             }
+            if (tmpFile.exists() && tmpFile.length() >= minExpectedBytes) {
+                if (destFile.exists()) destFile.delete()
+                tmpFile.renameTo(destFile)
+            } else {
+                tmpFile.delete()
+            }
         } catch (_: Exception) {
-            // Optional asset may not be bundled in non-UEFI builds
+            tmpFile.delete()
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         vmEngine = GuestVmEngine(applicationContext)
         diskManager = DiskImageManager(applicationContext)
+        downloadManager = UbuntuDownloadManager(applicationContext)
+        cloudInitGenerator = CloudInitSeedGenerator(applicationContext)
         extractAssetIfNeeded("qemu/edk2-aarch64-code.fd", File(filesDir, "edk2-aarch64-code.fd"))
         enableEdgeToEdge()
 
         setContent {
             MaterialTheme {
-                var isRunning by remember { mutableStateOf(false) }
+                var isProcessAlive by remember { mutableStateOf(false) }
+                var isGuestRunning by remember { mutableStateOf(false) }
                 var activePid by remember { mutableIntStateOf(-1) }
                 var uartInput by remember { mutableStateOf("") }
                 val logs = remember { mutableStateListOf<String>() }
@@ -67,6 +90,12 @@ class MainActivity : ComponentActivity() {
                 var importFileName by remember { mutableStateOf("") }
                 var importCopiedBytes by remember { mutableLongStateOf(0L) }
                 var importTotalBytes by remember { mutableLongStateOf(-1L) }
+
+                var isDownloading by remember { mutableStateOf(false) }
+                var downloadProgress by remember {
+                    mutableStateOf(DownloadProgress(DownloadPhase.FETCHING_METADATA, 0L, -1L, 0L, -1L))
+                }
+                var pendingDownload by remember { mutableStateOf<PendingDownloadState?>(downloadManager.getPendingDownloadState()) }
 
                 val runtimeAbi = remember { vmEngine.getRuntimeAbi() }
                 val is64BitHost = remember { vmEngine.isHost64Bit() }
@@ -90,7 +119,10 @@ class MainActivity : ComponentActivity() {
 
                         override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {
                             runOnUiThread {
-                                isRunning = running
+                                isProcessAlive = running
+                                if (!running) {
+                                    isGuestRunning = false
+                                }
                                 activePid = pid
                                 if (!running && exitCode != null) {
                                     logs.add(0, "[QEMU] State -> STOPPED (exitCode=$exitCode)")
@@ -98,17 +130,27 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+
+                        override fun onGuestConfirmed(pid: Int, qmpSummary: String?) {
+                            runOnUiThread {
+                                if (isProcessAlive && activePid == pid) {
+                                    isGuestRunning = true
+                                }
+                            }
+                        }
                     }
                 }
 
-                // Real startup verification of QEMU binary execution and disk state
+                // Real startup verification of QEMU binary execution, disk state, and paused downloads
                 LaunchedEffect(Unit) {
                     workerExecutor.execute {
                         val probed = vmEngine.probeQemuBinary()
                         val resolvedDisk = diskManager.resolveActiveDisk()
+                        val pending = downloadManager.getPendingDownloadState()
                         runOnUiThread {
                             binaryStatus = probed
                             diskStatus = resolvedDisk
+                            pendingDownload = pending
                         }
                         when (probed) {
                             is QemuBinaryStatus.Ready ->
@@ -128,6 +170,13 @@ class MainActivity : ComponentActivity() {
                                 appendLog("Disk image invalid (${resolvedDisk.displayName}): ${resolvedDisk.reason}", isError = true)
                             DiskStatus.Missing -> Unit
                         }
+                        if (pending != null) {
+                            val totalDesc = if (pending.totalBytes > 0L) DiskImageManager.formatBytes(pending.totalBytes) else "unknown"
+                            appendLog(
+                                "[DOWNLOAD] Saved partial Ubuntu image: ${DiskImageManager.formatBytes(pending.bytesDownloaded)} / $totalDesc. " +
+                                    "Tap 'Download Ubuntu ARM64' to resume."
+                            )
+                        }
                     }
                 }
 
@@ -138,8 +187,8 @@ class MainActivity : ComponentActivity() {
                         appendLog("[DISK] File selection cancelled.")
                         return@rememberLauncherForActivityResult
                     }
-                    if (isRunning || isImporting) {
-                        appendLog("Cannot import disk while VM is running or another import is active.", isError = true)
+                    if (isProcessAlive || isImporting || isDownloading) {
+                        appendLog("Cannot import disk while VM is active or download/import is running.", isError = true)
                         return@rememberLauncherForActivityResult
                     }
 
@@ -183,13 +232,87 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                fun startUbuntuDownload() {
+                    if (isProcessAlive || isImporting || isDownloading) return
+                    downloadPauseRequested.set(false)
+                    downloadCancelRequested.set(false)
+                    isDownloading = true
+                    downloadProgress = DownloadProgress(
+                        phase = DownloadPhase.FETCHING_METADATA,
+                        bytesDownloaded = pendingDownload?.bytesDownloaded ?: 0L,
+                        totalBytes = pendingDownload?.totalBytes ?: -1L,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L
+                    )
+                    appendLog("[DOWNLOAD] Requesting official Ubuntu 24.04 ARM64 image from ${UbuntuDownloadManager.CANONICAL_BASE_URL}")
+
+                    workerExecutor.execute {
+                        val outcome = downloadManager.downloadAndVerify(
+                            listener = object : UbuntuDownloadListener {
+                                override fun onProgress(progress: DownloadProgress) {
+                                    runOnUiThread {
+                                        downloadProgress = progress
+                                    }
+                                }
+                            },
+                            pauseRequested = downloadPauseRequested,
+                            cancelRequested = downloadCancelRequested
+                        )
+
+                        runOnUiThread {
+                            isDownloading = false
+                            when (outcome) {
+                                is UbuntuDownloadOutcome.Completed -> {
+                                    pendingDownload = null
+                                    diskStatus = outcome.diskStatus
+                                    appendLog(
+                                        "[DOWNLOAD] Verified SHA-256=${outcome.verifiedSha256.take(16)}... & QCOW2 v${outcome.diskStatus.qcow2Version} " +
+                                            "(${DiskImageManager.formatBytes(outcome.diskStatus.fileSizeBytes)}) -> ${outcome.diskStatus.path}"
+                                    )
+                                }
+                                is UbuntuDownloadOutcome.Paused -> {
+                                    pendingDownload = downloadManager.getPendingDownloadState()
+                                    val totalText = if (outcome.totalBytes > 0L) DiskImageManager.formatBytes(outcome.totalBytes) else "unknown"
+                                    appendLog("[DOWNLOAD] Paused at ${DiskImageManager.formatBytes(outcome.bytesDownloaded)} / $totalText (saved in app storage).")
+                                }
+                                UbuntuDownloadOutcome.Cancelled -> {
+                                    pendingDownload = null
+                                    diskStatus = diskManager.resolveActiveDisk()
+                                    appendLog("[DOWNLOAD] Cancelled and partial file removed.")
+                                }
+                                is UbuntuDownloadOutcome.Failed -> {
+                                    pendingDownload = downloadManager.getPendingDownloadState()
+                                    diskStatus = diskManager.resolveActiveDisk()
+                                    appendLog("Ubuntu download failed: ${outcome.reason}", isError = true)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 val binaryText = when (val b = binaryStatus) {
                     QemuBinaryStatus.Checking -> "Binary (${vmEngine.getNativeQemuBinaryPath()}): CHECKING..."
                     is QemuBinaryStatus.Ready -> "Binary (${vmEngine.getNativeQemuBinaryPath()}): READY (${b.versionBanner})"
                     is QemuBinaryStatus.Failed -> "Binary (${vmEngine.getNativeQemuBinaryPath()}): FAILED (${b.reason})"
                 }
 
-                val diskText = if (isImporting) {
+                val diskText = if (isDownloading) {
+                    when (downloadProgress.phase) {
+                        DownloadPhase.FETCHING_METADATA ->
+                            "Disk (${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): CONNECTING..."
+                        DownloadPhase.DOWNLOADING -> {
+                            val pct = if (downloadProgress.totalBytes > 0L) {
+                                ((downloadProgress.bytesDownloaded * 100L) / downloadProgress.totalBytes).coerceIn(0L, 100L)
+                            } else null
+                            val pctText = if (pct != null) "$pct%" else DiskImageManager.formatBytes(downloadProgress.bytesDownloaded)
+                            "Disk (${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): DOWNLOADING ($pctText)"
+                        }
+                        DownloadPhase.VERIFYING_SHA256 ->
+                            "Disk (${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): VERIFYING SHA-256..."
+                        DownloadPhase.VERIFYING_QCOW2 ->
+                            "Disk (${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): VERIFYING QCOW2..."
+                    }
+                } else if (isImporting) {
                     val pct = if (importTotalBytes > 0L) {
                         ((importCopiedBytes * 100L) / importTotalBytes).coerceIn(0L, 100L)
                     } else null
@@ -201,9 +324,22 @@ class MainActivity : ComponentActivity() {
                             "Disk (${d.displayName}): READY (${DiskImageManager.formatBytes(d.fileSizeBytes)}, QCOW2 v${d.qcow2Version})"
                         is DiskStatus.Invalid ->
                             "Disk (${d.displayName}): INVALID (${d.reason})"
-                        DiskStatus.Missing ->
-                            "Disk (ubuntu-24.04-arm64.qcow2): MISSING"
+                        DiskStatus.Missing -> {
+                            val p = pendingDownload
+                            if (p != null) {
+                                val totalDesc = if (p.totalBytes > 0L) DiskImageManager.formatBytes(p.totalBytes) else "unknown"
+                                "Disk (${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): PAUSED (${DiskImageManager.formatBytes(p.bytesDownloaded)} / $totalDesc)"
+                            } else {
+                                "Disk (ubuntu-24.04-arm64.qcow2): MISSING"
+                            }
+                        }
                     }
+                }
+
+                val processText = when {
+                    !isProcessAlive -> "Process: STOPPED"
+                    isGuestRunning -> "Process: RUNNING (PID $activePid)"
+                    else -> "Process: STARTING (PID $activePid)"
                 }
 
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -231,7 +367,7 @@ class MainActivity : ComponentActivity() {
                             fontFamily = FontFamily.Monospace
                         )
                         Text(
-                            text = "Process: ${if (isRunning) "RUNNING (PID $activePid)" else "STOPPED"}",
+                            text = processText,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )
@@ -239,14 +375,14 @@ class MainActivity : ComponentActivity() {
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                enabled = !isRunning && !isImporting,
+                                enabled = !isProcessAlive && !isImporting && !isDownloading,
                                 onClick = {
                                     val resolved = diskManager.resolveActiveDisk()
                                     diskStatus = resolved
                                     when (resolved) {
                                         DiskStatus.Missing -> {
                                             appendLog(
-                                                "Guest disk image not found. Tap 'Import Ubuntu Disk' to select a valid .qcow2 file.",
+                                                "Guest disk image not found. Tap 'Download Ubuntu ARM64' or 'Import Ubuntu Disk' first.",
                                                 isError = true
                                             )
                                         }
@@ -258,13 +394,34 @@ class MainActivity : ComponentActivity() {
                                         }
                                         is DiskStatus.Ready -> {
                                             workerExecutor.execute {
+                                                val hasBios = File(biosPath).exists() && File(biosPath).length() >= 1024L * 1024L
+                                                val hasKernel = File(kernelPath).exists() && File(initrdPath).exists()
+                                                if (!hasBios && !hasKernel) {
+                                                    appendLog(
+                                                        "Cannot boot Ubuntu ARM64: missing UEFI firmware (edk2-aarch64-code.fd) and kernel/initrd.",
+                                                        isError = true
+                                                    )
+                                                    return@execute
+                                                }
+                                                val seedPath = try {
+                                                    val seed = cloudInitGenerator.ensureSeedIso()
+                                                    appendLog(
+                                                        "[CLOUD-INIT] CIDATA seed ready (${seed.isoSizeBytes} B) -> login: user='${seed.username}' pass='${seed.password}'"
+                                                    )
+                                                    seed.isoPath
+                                                } catch (e: Exception) {
+                                                    appendLog("Failed creating cloud-init seed ISO: ${e.message}", isError = true)
+                                                    null
+                                                }
                                                 vmEngine.startVirtualMachine(
                                                     VmLaunchConfig(
-                                                        ramMb = if (is64BitHost) 2048 else 512,
+                                                        cpuCores = if (is64BitHost) 4 else 2,
+                                                        ramMb = if (is64BitHost) 2048 else 768,
                                                         diskPath = resolved.path,
-                                                        kernelPath = if (File(kernelPath).exists()) kernelPath else null,
-                                                        initrdPath = if (File(initrdPath).exists()) initrdPath else null,
-                                                        biosPath = if (File(biosPath).exists()) biosPath else null
+                                                        kernelPath = if (hasKernel) kernelPath else null,
+                                                        initrdPath = if (hasKernel) initrdPath else null,
+                                                        biosPath = if (hasBios) biosPath else null,
+                                                        seedIsoPath = seedPath
                                                     ),
                                                     listener
                                                 )
@@ -276,7 +433,7 @@ class MainActivity : ComponentActivity() {
                                 Text("Start VM")
                             }
                             Button(
-                                enabled = isRunning,
+                                enabled = isProcessAlive,
                                 onClick = {
                                     workerExecutor.execute {
                                         vmEngine.stopVirtualMachine(listener = listener)
@@ -286,14 +443,19 @@ class MainActivity : ComponentActivity() {
                                 Text("Stop VM")
                             }
                             OutlinedButton(
-                                enabled = isRunning,
+                                enabled = isProcessAlive,
                                 onClick = {
                                     workerExecutor.execute {
                                         val status = vmEngine.sendQmpCommand("query-status")
                                         val stillAlive = vmEngine.isRunning()
                                         runOnUiThread {
-                                            isRunning = stillAlive
-                                            if (!stillAlive) activePid = -1
+                                            isProcessAlive = stillAlive
+                                            if (!stillAlive) {
+                                                isGuestRunning = false
+                                                activePid = -1
+                                            } else if (status.contains("\"running\"")) {
+                                                isGuestRunning = true
+                                            }
                                         }
                                         appendLog("[QMP] $status", isError = status.contains("\"error\""))
                                     }
@@ -304,20 +466,81 @@ class MainActivity : ComponentActivity() {
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedButton(
-                                enabled = !isRunning && !isImporting,
+                                enabled = !isProcessAlive && !isImporting && !isDownloading,
                                 onClick = { importPickerLauncher.launch(arrayOf("*/*")) }
                             ) {
                                 Text("Import Ubuntu Disk")
+                            }
+                            Button(
+                                enabled = !isProcessAlive && !isImporting && !isDownloading,
+                                onClick = { startUbuntuDownload() }
+                            ) {
+                                Text("Download Ubuntu ARM64")
                             }
                             if (isImporting) {
                                 TextButton(onClick = { importCancelled.set(true) }) {
                                     Text("Cancel")
                                 }
+                            }
+                            if (isDownloading) {
+                                OutlinedButton(onClick = { downloadPauseRequested.set(true) }) {
+                                    Text("Pause")
+                                }
+                                TextButton(onClick = { downloadCancelRequested.set(true) }) {
+                                    Text("Cancel")
+                                }
+                            } else if (pendingDownload != null) {
+                                TextButton(onClick = {
+                                    downloadManager.discardPendingDownload()
+                                    pendingDownload = null
+                                    appendLog("[DOWNLOAD] Discarded partial download.")
+                                }) {
+                                    Text("Discard Partial")
+                                }
+                            }
+                        }
+
+                        if (isDownloading) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val p = downloadProgress
+                            if (p.totalBytes > 0L && (p.phase == DownloadPhase.DOWNLOADING || p.phase == DownloadPhase.VERIFYING_SHA256)) {
+                                val fraction = (p.bytesDownloaded.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                LinearProgressIndicator(
+                                    progress = { fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                val statusLine = if (p.phase == DownloadPhase.VERIFYING_SHA256) {
+                                    "Verifying SHA-256: ${DiskImageManager.formatBytes(p.bytesDownloaded)} / ${DiskImageManager.formatBytes(p.totalBytes)} (${(fraction * 100).toInt()}%)"
+                                } else {
+                                    val speedStr = if (p.speedBytesPerSec > 0L) "${DiskImageManager.formatBytes(p.speedBytesPerSec)}/s" else "--"
+                                    val etaStr = UbuntuDownloadManager.formatDuration(p.etaSeconds)
+                                    "${DiskImageManager.formatBytes(p.bytesDownloaded)} / ${DiskImageManager.formatBytes(p.totalBytes)} (${(fraction * 100).toInt()}%) | $speedStr | ETA $etaStr"
+                                }
+                                Text(
+                                    text = statusLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = when (p.phase) {
+                                        DownloadPhase.FETCHING_METADATA -> "Fetching Canonical SHA256SUMS and file metadata..."
+                                        DownloadPhase.DOWNLOADING -> "Downloading: ${DiskImageManager.formatBytes(p.bytesDownloaded)}"
+                                        DownloadPhase.VERIFYING_SHA256 -> "Verifying SHA-256..."
+                                        DownloadPhase.VERIFYING_QCOW2 -> "Verifying binary QCOW2 header..."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             }
                         }
 
@@ -356,7 +579,7 @@ class MainActivity : ComponentActivity() {
                                 singleLine = true
                             )
                             Button(
-                                enabled = isRunning && uartInput.isNotBlank(),
+                                enabled = isProcessAlive && uartInput.isNotBlank(),
                                 onClick = {
                                     val cmd = uartInput
                                     uartInput = ""
@@ -367,8 +590,11 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             val stillAlive = vmEngine.isRunning()
                                             runOnUiThread {
-                                                isRunning = stillAlive
-                                                if (!stillAlive) activePid = -1
+                                                isProcessAlive = stillAlive
+                                                if (!stillAlive) {
+                                                    isGuestRunning = false
+                                                    activePid = -1
+                                                }
                                             }
                                             appendLog("UART channel not ready or QEMU process exited.", isError = true)
                                         }
@@ -398,6 +624,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         importCancelled.set(true)
+        // Pause download cleanly so partial file remains resumable after app close
+        downloadPauseRequested.set(true)
         vmEngine.stopVirtualMachine(force = true)
         workerExecutor.shutdownNow()
     }

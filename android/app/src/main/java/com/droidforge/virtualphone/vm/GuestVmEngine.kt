@@ -23,6 +23,7 @@ data class VmLaunchConfig(
     val initrdPath: String? = null,
     val kernelAppend: String = "console=ttyAMA0 root=/dev/vda1 rw",
     val biosPath: String? = null,
+    val seedIsoPath: String? = null,
     val enableNetworking: Boolean = true,
     val useKvmIfAvailable: Boolean = false
 )
@@ -36,6 +37,7 @@ sealed class QemuBinaryStatus {
 interface VmEventListener {
     fun onOutput(line: String, isError: Boolean)
     fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
+    fun onGuestConfirmed(pid: Int, qmpSummary: String?) {}
 }
 
 class GuestVmEngine(private val context: Context) {
@@ -60,6 +62,7 @@ class GuestVmEngine(private val context: Context) {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
     private val diskManager = DiskImageManager(context)
+    private val qmpLock = Any()
 
     @Volatile
     var currentPid: Int = -1
@@ -192,13 +195,20 @@ class GuestVmEngine(private val context: Context) {
 
         args += listOf(
             "-drive", "if=none,id=hd0,file=${config.diskPath},format=${config.diskFormat}",
-            "-device", "virtio-blk-pci,drive=hd0"
+            "-device", "virtio-blk-pci,drive=hd0,bootindex=1"
         )
+
+        if (!config.seedIsoPath.isNullOrBlank() && File(config.seedIsoPath).exists()) {
+            args += listOf(
+                "-drive", "if=none,id=cidata,file=${config.seedIsoPath},format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=cidata"
+            )
+        }
 
         if (config.enableNetworking) {
             args += listOf(
                 "-netdev", "user,id=net0",
-                "-device", "virtio-net-pci,netdev=net0"
+                "-device", "virtio-net-pci,netdev=net0,romfile="
             )
         }
 
@@ -340,6 +350,8 @@ class GuestVmEngine(private val context: Context) {
             val stdoutPartial = StringBuilder()
             val stderrPartial = StringBuilder()
             var lastRxTimeMs = System.currentTimeMillis()
+            var confirmedExecution = false
+            var lastQmpProbeMs = 0L
 
             try {
                 while (monitoring.get()) {
@@ -375,6 +387,20 @@ class GuestVmEngine(private val context: Context) {
                         listener.onStateChanged(false, -1, exitCode)
                         break
                     }
+
+                    if (!confirmedExecution && (now - lastQmpProbeMs >= 200L)) {
+                        lastQmpProbeMs = now
+                        val qmpFile = File(getQmpSocketPath())
+                        if (qmpFile.exists()) {
+                            val qmpReply = sendQmpCommand("query-status")
+                            if (qmpReply.contains("\"return\"") && !qmpReply.contains("\"error\"")) {
+                                confirmedExecution = true
+                                listener.onOutput("[QMP] Confirmed active VM: $qmpReply", false)
+                                listener.onGuestConfirmed(pid, qmpReply)
+                            }
+                        }
+                    }
+
                     Thread.sleep(60)
                 }
             } catch (t: Throwable) {
@@ -402,23 +428,25 @@ class GuestVmEngine(private val context: Context) {
         if (!File(sockPath).exists()) {
             return "{\"error\":\"QMP socket not created at $sockPath\"}"
         }
-        return try {
-            LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
-                socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
-                socket.soTimeout = 3000
-                val reader = BufferedReader(InputStreamReader(socket.inputStream))
-                val writer = socket.outputStream.bufferedWriter()
-                val greeting = reader.readLine()
-                writer.write("{\"execute\":\"qmp_capabilities\"}\n")
-                writer.flush()
-                reader.readLine()
-                writer.write("{\"execute\":\"$executeCommand\"}\n")
-                writer.flush()
-                val response = reader.readLine() ?: ""
-                "greeting=$greeting | response=$response"
+        synchronized(qmpLock) {
+            return try {
+                LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+                    socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                    socket.soTimeout = 3000
+                    val reader = BufferedReader(InputStreamReader(socket.inputStream))
+                    val writer = socket.outputStream.bufferedWriter()
+                    val greeting = reader.readLine()
+                    writer.write("{\"execute\":\"qmp_capabilities\"}\n")
+                    writer.flush()
+                    reader.readLine()
+                    writer.write("{\"execute\":\"$executeCommand\"}\n")
+                    writer.flush()
+                    val response = reader.readLine() ?: ""
+                    "greeting=$greeting | response=$response"
+                }
+            } catch (e: Exception) {
+                "{\"error\":\"${e.message}\"}"
             }
-        } catch (e: Exception) {
-            "{\"error\":\"${e.message}\"}"
         }
     }
 

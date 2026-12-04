@@ -290,6 +290,32 @@ class DiskImageManager(private val context: Context) {
             .commit()
     }
 
+    fun registerVerifiedDisk(file: File, displayName: String = file.name): Result<DiskStatus.Ready> {
+        val validation = validateQcow2File(file)
+        if (!validation.valid) {
+            return Result.failure(
+                IOException("Cannot register invalid QCOW2 file '${file.name}': ${validation.errorMessage}")
+            )
+        }
+        if (disksDir.exists()) {
+            disksDir.listFiles()?.forEach { other ->
+                if (other.isFile && other.absolutePath != file.absolutePath && !other.name.endsWith(TMP_SUFFIX)) {
+                    other.delete()
+                }
+            }
+        }
+        persistActiveDisk(file.absolutePath, displayName, validation.fileSizeBytes)
+        return Result.success(
+            DiskStatus.Ready(
+                path = file.absolutePath,
+                displayName = displayName,
+                fileSizeBytes = validation.fileSizeBytes,
+                qcow2Version = validation.version,
+                virtualSizeBytes = validation.virtualSizeBytes
+            )
+        )
+    }
+
     private fun persistActiveDisk(path: String, displayName: String, sizeBytes: Long) {
         prefs.edit()
             .putString(KEY_ACTIVE_DISK_PATH, path)

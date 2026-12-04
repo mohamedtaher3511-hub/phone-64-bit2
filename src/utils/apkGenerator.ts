@@ -853,6 +853,7 @@ class DiskImageManager(private val context: Context) {
             }
         }
 
+        // Check legacy ADB push path if present in app filesDir
         val legacyFile = File(context.filesDir, DEFAULT_LEGACY_DISK_NAME)
         if (legacyFile.exists()) {
             val validation = validateQcow2File(legacyFile)
@@ -874,6 +875,7 @@ class DiskImageManager(private val context: Context) {
             }
         }
 
+        // Fallback: check if any validated disk already sits in filesDir/disks
         if (disksDir.exists()) {
             val candidate = disksDir.listFiles()
                 ?.firstOrNull { it.isFile && !it.name.endsWith(TMP_SUFFIX) }
@@ -901,6 +903,32 @@ class DiskImageManager(private val context: Context) {
             .remove(KEY_ACTIVE_DISK_NAME)
             .remove(KEY_ACTIVE_DISK_SIZE_BYTES)
             .commit()
+    }
+
+    fun registerVerifiedDisk(file: File, displayName: String = file.name): Result<DiskStatus.Ready> {
+        val validation = validateQcow2File(file)
+        if (!validation.valid) {
+            return Result.failure(
+                IOException("Cannot register invalid QCOW2 file '\${file.name}': \${validation.errorMessage}")
+            )
+        }
+        if (disksDir.exists()) {
+            disksDir.listFiles()?.forEach { other ->
+                if (other.isFile && other.absolutePath != file.absolutePath && !other.name.endsWith(TMP_SUFFIX)) {
+                    other.delete()
+                }
+            }
+        }
+        persistActiveDisk(file.absolutePath, displayName, validation.fileSizeBytes)
+        return Result.success(
+            DiskStatus.Ready(
+                path = file.absolutePath,
+                displayName = displayName,
+                fileSizeBytes = validation.fileSizeBytes,
+                qcow2Version = validation.version,
+                virtualSizeBytes = validation.virtualSizeBytes
+            )
+        )
     }
 
     private fun persistActiveDisk(path: String, displayName: String, sizeBytes: Long) {
@@ -976,6 +1004,7 @@ class DiskImageManager(private val context: Context) {
         val (rawDisplayName, expectedSizeBytes) = queryUriMetadata(uri)
         val safeName = sanitizeFileName(rawDisplayName)
 
+        // Check available internal storage before starting copy
         val availableBytes = StatFs(disksDir.absolutePath).availableBytes
         if (expectedSizeBytes > 0L && availableBytes < expectedSizeBytes + MIN_FREE_SPACE_MARGIN_BYTES) {
             return Result.failure(
@@ -1002,6 +1031,8 @@ class DiskImageManager(private val context: Context) {
                     val buffer = ByteArray(COPY_BUFFER_BYTES)
                     var headerValidated = false
                     var lastProgressReportMs = 0L
+
+                    // Read initial header chunk first so non-QCOW2 files fail immediately
                     val headerAccum = ByteArray(MIN_QCOW2_V3_HEADER_BYTES)
                     var headerAccumLen = 0
 
@@ -1074,11 +1105,13 @@ class DiskImageManager(private val context: Context) {
                 return Result.failure(IOException("Failed to finalize imported disk file at \${targetFile.absolutePath}"))
             }
 
+            // Clean up any older imported disks inside private disksDir only after verified replacement
             disksDir.listFiles()?.forEach { other ->
                 if (other.isFile && other.absolutePath != targetFile.absolutePath) {
                     other.delete()
                 }
             }
+            // Remove legacy disk if different path inside filesDir so status stays consistent
             val legacy = File(context.filesDir, DEFAULT_LEGACY_DISK_NAME)
             if (legacy.exists() && legacy.absolutePath != targetFile.absolutePath) {
                 legacy.delete()
@@ -1109,11 +1142,865 @@ class DiskImageManager(private val context: Context) {
         }
     }
 
+    /**
+     * Imports directly from a local source File (useful for instrumentation tests without deleting the source).
+     */
     fun importFromLocalFile(sourceFile: File, listener: DiskImportListener? = null): Result<DiskStatus.Ready> {
         if (!sourceFile.exists() || !sourceFile.isFile || !sourceFile.canRead()) {
             return Result.failure(IOException("Source disk file does not exist or is unreadable: \${sourceFile.absolutePath}"))
         }
         return importFromUri(Uri.fromFile(sourceFile), listener)
+    }
+}
+`,
+
+    [`app/src/main/java/${packagePath}/vm/UbuntuDownloadManager.kt`]: `package ${packageName}.vm
+
+import android.content.Context
+import android.os.StatFs
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class DownloadPhase {
+    FETCHING_METADATA,
+    DOWNLOADING,
+    VERIFYING_SHA256,
+    VERIFYING_QCOW2
+}
+
+data class DownloadProgress(
+    val phase: DownloadPhase,
+    val bytesDownloaded: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long,
+    val etaSeconds: Long
+)
+
+data class PendingDownloadState(
+    val bytesDownloaded: Long,
+    val totalBytes: Long,
+    val expectedSha256: String
+)
+
+sealed class UbuntuDownloadOutcome {
+    data class Completed(
+        val diskStatus: DiskStatus.Ready,
+        val verifiedSha256: String
+    ) : UbuntuDownloadOutcome()
+
+    data class Paused(
+        val bytesDownloaded: Long,
+        val totalBytes: Long
+    ) : UbuntuDownloadOutcome()
+
+    data object Cancelled : UbuntuDownloadOutcome()
+
+    data class Failed(val reason: String) : UbuntuDownloadOutcome()
+}
+
+interface UbuntuDownloadListener {
+    fun onProgress(progress: DownloadProgress)
+}
+
+class UbuntuDownloadManager(private val context: Context) {
+    companion object {
+        const val CANONICAL_BASE_URL = "https://cloud-images.ubuntu.com/noble/current/"
+        const val UBUNTU_IMAGE_NAME = "noble-server-cloudimg-arm64.img"
+        const val UBUNTU_IMAGE_URL = "\${CANONICAL_BASE_URL}\${UBUNTU_IMAGE_NAME}"
+        const val UBUNTU_SHA256SUMS_URL = "\${CANONICAL_BASE_URL}SHA256SUMS"
+        const val FINAL_QCOW2_FILENAME = "ubuntu-24.04-arm64.qcow2"
+
+        private const val PREFS_NAME = "droidforge_ubuntu_dl_prefs"
+        private const val KEY_EXPECTED_SHA256 = "dl_expected_sha256"
+        private const val KEY_ETAG = "dl_etag"
+        private const val KEY_TOTAL_BYTES = "dl_total_bytes"
+        private const val KEY_PAUSED = "dl_paused"
+
+        private const val DOWNLOADS_SUBDIR = "downloads"
+        private const val PART_FILENAME = "\$UBUNTU_IMAGE_NAME.downloading.part"
+        private const val BUFFER_BYTES = 128 * 1024
+        private const val FREE_SPACE_SAFETY_BYTES = 64L * 1024L * 1024L
+        private const val CONNECT_TIMEOUT_MS = 20_000
+        private const val READ_TIMEOUT_MS = 30_000
+
+        fun parseSha256FromSums(sha256SumsBody: String, targetFilename: String = UBUNTU_IMAGE_NAME): String? {
+            val pattern = Regex("""^([0-9a-fA-F]{64})\\s+[* ]?(.+)\$""")
+            for (rawLine in sha256SumsBody.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                val match = pattern.matchEntire(line) ?: continue
+                val hash = match.groupValues[1].lowercase(Locale.US)
+                val name = match.groupValues[2].trim().removePrefix("./")
+                if (name == targetFilename) {
+                    return hash
+                }
+            }
+            return null
+        }
+
+        fun formatDuration(seconds: Long): String {
+            if (seconds < 0L) return "--"
+            val h = seconds / 3600L
+            val m = (seconds % 3600L) / 60L
+            val s = seconds % 60L
+            return when {
+                h > 0L -> String.format(Locale.US, "%dh %02dm", h, m)
+                m > 0L -> String.format(Locale.US, "%dm %02ds", m, s)
+                else -> String.format(Locale.US, "%ds", s)
+            }
+        }
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val downloadsDir = File(context.filesDir, DOWNLOADS_SUBDIR)
+    private val diskManager = DiskImageManager(context)
+
+    fun getPartFile(): File = File(downloadsDir, PART_FILENAME)
+
+    fun getFinalImageFile(): File = File(context.filesDir, FINAL_QCOW2_FILENAME)
+
+    fun getPendingDownloadState(): PendingDownloadState? {
+        val partFile = getPartFile()
+        if (!partFile.exists() || partFile.length() <= 0L) return null
+        val total = prefs.getLong(KEY_TOTAL_BYTES, -1L)
+        val sha = prefs.getString(KEY_EXPECTED_SHA256, "") ?: ""
+        return PendingDownloadState(
+            bytesDownloaded = partFile.length(),
+            totalBytes = total,
+            expectedSha256 = sha
+        )
+    }
+
+    fun discardPendingDownload() {
+        val part = getPartFile()
+        if (part.exists()) part.delete()
+        clearPendingMetadata()
+    }
+
+    private fun clearPendingMetadata() {
+        prefs.edit()
+            .remove(KEY_EXPECTED_SHA256)
+            .remove(KEY_ETAG)
+            .remove(KEY_TOTAL_BYTES)
+            .remove(KEY_PAUSED)
+            .commit()
+    }
+
+    private fun savePendingMetadata(sha256: String, etag: String, totalBytes: Long, paused: Boolean) {
+        prefs.edit()
+            .putString(KEY_EXPECTED_SHA256, sha256)
+            .putString(KEY_ETAG, etag)
+            .putLong(KEY_TOTAL_BYTES, totalBytes)
+            .putBoolean(KEY_PAUSED, paused)
+            .commit()
+    }
+
+    private fun fetchTextOverHttps(urlString: String): String {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "DroidForgePro/1.0")
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IOException("HTTP \$code fetching \$urlString")
+            }
+            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private data class RemoteHeadMetadata(
+        val contentLength: Long,
+        val etag: String,
+        val supportsRange: Boolean
+    )
+
+    private fun probeRemoteImage(urlString: String): RemoteHeadMetadata {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "DroidForgePro/1.0")
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IOException("HTTP \$code probing \$urlString")
+            }
+            val length = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+            val etag = conn.getHeaderField("ETag")?.trim().orEmpty()
+            val acceptRanges = conn.getHeaderField("Accept-Ranges")?.lowercase(Locale.US).orEmpty()
+            return RemoteHeadMetadata(
+                contentLength = length,
+                etag = etag,
+                supportsRange = acceptRanges.contains("bytes")
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun computeFileSha256(
+        file: File,
+        onBytesHashed: ((hashed: Long, total: Long) -> Unit)? = null
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val total = file.length()
+        val buf = ByteArray(BUFFER_BYTES)
+        var hashed = 0L
+        var lastEmitMs = 0L
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+                hashed += n
+                val now = System.currentTimeMillis()
+                if (onBytesHashed != null && (now - lastEmitMs >= 150L || hashed == total)) {
+                    lastEmitMs = now
+                    onBytesHashed(hashed, total)
+                }
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun downloadAndVerify(
+        listener: UbuntuDownloadListener,
+        pauseRequested: AtomicBoolean,
+        cancelRequested: AtomicBoolean
+    ): UbuntuDownloadOutcome {
+        if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+            return UbuntuDownloadOutcome.Failed("Cannot create download directory: \${downloadsDir.absolutePath}")
+        }
+
+        listener.onProgress(DownloadProgress(DownloadPhase.FETCHING_METADATA, 0L, -1L, 0L, -1L))
+
+        val expectedSha256: String
+        val remoteMeta: RemoteHeadMetadata
+        try {
+            val sumsText = fetchTextOverHttps(UBUNTU_SHA256SUMS_URL)
+            expectedSha256 = parseSha256FromSums(sumsText, UBUNTU_IMAGE_NAME)
+                ?: return UbuntuDownloadOutcome.Failed("Official SHA256SUMS missing entry for \$UBUNTU_IMAGE_NAME")
+            remoteMeta = probeRemoteImage(UBUNTU_IMAGE_URL)
+        } catch (t: Throwable) {
+            return UbuntuDownloadOutcome.Failed("Failed fetching Canonical metadata: \${t.message ?: t::class.java.simpleName}")
+        }
+
+        val partFile = getPartFile()
+        val totalBytes = remoteMeta.contentLength
+        val savedSha = prefs.getString(KEY_EXPECTED_SHA256, null)
+        val savedEtag = prefs.getString(KEY_ETAG, null)
+
+        val canAttemptResume = partFile.exists() &&
+            partFile.length() > 0L &&
+            savedSha == expectedSha256 &&
+            (remoteMeta.etag.isBlank() || savedEtag == remoteMeta.etag) &&
+            (totalBytes <= 0L || partFile.length() <= totalBytes)
+
+        if (partFile.exists() && !canAttemptResume) {
+            partFile.delete()
+        }
+
+        var existingBytes = if (canAttemptResume) partFile.length() else 0L
+        savePendingMetadata(expectedSha256, remoteMeta.etag, totalBytes, paused = false)
+
+        val remainingNeeded = if (totalBytes > 0L) (totalBytes - existingBytes).coerceAtLeast(0L) else 1024L * 1024L * 1024L
+        val availableBytes = StatFs(context.filesDir.absolutePath).availableBytes
+        if (availableBytes < remainingNeeded + FREE_SPACE_SAFETY_BYTES) {
+            return UbuntuDownloadOutcome.Failed(
+                "Insufficient storage space: need \${DiskImageManager.formatBytes(remainingNeeded + FREE_SPACE_SAFETY_BYTES)}, " +
+                    "only \${DiskImageManager.formatBytes(availableBytes)} free."
+            )
+        }
+
+        if (totalBytes <= 0L || existingBytes < totalBytes) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(UBUNTU_IMAGE_URL).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "DroidForgePro/1.0")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    if (existingBytes > 0L && remoteMeta.supportsRange) {
+                        setRequestProperty("Range", "bytes=\$existingBytes-")
+                    }
+                }
+
+                val code = conn.responseCode
+                if (code == 416 && totalBytes > 0L && existingBytes == totalBytes) {
+                    // Already downloaded full size
+                } else {
+                    val appendMode = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
+                    if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                        return UbuntuDownloadOutcome.Failed("Server returned HTTP \$code for Ubuntu image")
+                    }
+                    if (!appendMode && existingBytes > 0L) {
+                        existingBytes = 0L
+                    }
+
+                    val expectedTotal = if (totalBytes > 0L) {
+                        totalBytes
+                    } else {
+                        val contentLen = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                        if (appendMode && contentLen > 0L) existingBytes + contentLen else contentLen
+                    }
+
+                    var downloaded = existingBytes
+                    var emaSpeed = 0.0
+                    var windowStartMs = System.currentTimeMillis()
+                    var windowBytes = 0L
+                    var lastEmitMs = 0L
+
+                    conn.inputStream.use { input ->
+                        FileOutputStream(partFile, appendMode).use { output ->
+                            val buf = ByteArray(BUFFER_BYTES)
+                            while (true) {
+                                if (cancelRequested.get()) {
+                                    output.flush()
+                                    partFile.delete()
+                                    clearPendingMetadata()
+                                    return UbuntuDownloadOutcome.Cancelled
+                                }
+                                if (pauseRequested.get()) {
+                                    output.flush()
+                                    output.fd.sync()
+                                    savePendingMetadata(expectedSha256, remoteMeta.etag, expectedTotal, paused = true)
+                                    return UbuntuDownloadOutcome.Paused(downloaded, expectedTotal)
+                                }
+
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+
+                                output.write(buf, 0, n)
+                                downloaded += n
+                                windowBytes += n
+
+                                // Fast-fail if first bytes are HTML/error instead of QCOW2
+                                if (!appendMode && downloaded >= 104L && (downloaded - n) < 104L) {
+                                    val preHeader = ByteArray(104)
+                                    val hdrRead = FileInputStream(partFile).use { fis -> fis.read(preHeader) }
+                                    val preVal = diskManager.validateQcow2Header(preHeader, hdrRead, maxOf(expectedTotal, hdrRead.toLong()))
+                                    if (!preVal.valid) {
+                                        throw IOException("Downloaded stream is not valid QCOW2: \${preVal.errorMessage}")
+                                    }
+                                }
+
+                                val now = System.currentTimeMillis()
+                                val elapsedMs = now - windowStartMs
+                                if (elapsedMs >= 500L) {
+                                    val instSpeed = (windowBytes * 1000.0) / elapsedMs.toDouble()
+                                    emaSpeed = if (emaSpeed <= 0.0) instSpeed else (0.35 * instSpeed + 0.65 * emaSpeed)
+                                    windowStartMs = now
+                                    windowBytes = 0L
+                                }
+                                if (now - lastEmitMs >= 150L || (expectedTotal > 0L && downloaded >= expectedTotal)) {
+                                    lastEmitMs = now
+                                    val speedLong = emaSpeed.toLong()
+                                    val etaSec = if (expectedTotal > 0L && speedLong > 0L) {
+                                        ((expectedTotal - downloaded).coerceAtLeast(0L)) / speedLong
+                                    } else {
+                                        -1L
+                                    }
+                                    listener.onProgress(
+                                        DownloadProgress(
+                                            phase = DownloadPhase.DOWNLOADING,
+                                            bytesDownloaded = downloaded,
+                                            totalBytes = expectedTotal,
+                                            speedBytesPerSec = speedLong,
+                                            etaSeconds = etaSec
+                                        )
+                                    )
+                                }
+                            }
+                            output.flush()
+                            output.fd.sync()
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (cancelRequested.get()) {
+                    partFile.delete()
+                    clearPendingMetadata()
+                    return UbuntuDownloadOutcome.Cancelled
+                }
+                if (pauseRequested.get()) {
+                    savePendingMetadata(expectedSha256, remoteMeta.etag, totalBytes, paused = true)
+                    return UbuntuDownloadOutcome.Paused(partFile.length(), totalBytes)
+                }
+                return UbuntuDownloadOutcome.Failed("Download interrupted: \${t.message ?: t::class.java.simpleName}")
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+        if (totalBytes > 0L && partFile.length() != totalBytes) {
+            savePendingMetadata(expectedSha256, remoteMeta.etag, totalBytes, paused = true)
+            return UbuntuDownloadOutcome.Failed(
+                "Incomplete file size: expected \${DiskImageManager.formatBytes(totalBytes)}, got \${DiskImageManager.formatBytes(partFile.length())}"
+            )
+        }
+
+        // Verify SHA-256 against official Canonical SHA256SUMS
+        val actualSha256 = try {
+            computeFileSha256(partFile) { hashed, total ->
+                listener.onProgress(
+                    DownloadProgress(
+                        phase = DownloadPhase.VERIFYING_SHA256,
+                        bytesDownloaded = hashed,
+                        totalBytes = total,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L
+                    )
+                )
+            }
+        } catch (t: Throwable) {
+            return UbuntuDownloadOutcome.Failed("Failed computing SHA-256: \${t.message}")
+        }
+
+        if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+            partFile.delete()
+            clearPendingMetadata()
+            return UbuntuDownloadOutcome.Failed(
+                "SHA-256 verification failed! Expected \$expectedSha256, got \$actualSha256"
+            )
+        }
+
+        // Verify binary QCOW2 header before finalizing
+        listener.onProgress(
+            DownloadProgress(DownloadPhase.VERIFYING_QCOW2, partFile.length(), partFile.length(), 0L, 0L)
+        )
+        val qcow2Validation = diskManager.validateQcow2File(partFile)
+        if (!qcow2Validation.valid) {
+            partFile.delete()
+            clearPendingMetadata()
+            return UbuntuDownloadOutcome.Failed(
+                "QCOW2 header verification failed: \${qcow2Validation.errorMessage}"
+            )
+        }
+
+        // Move verified image to ubuntu-24.04-arm64.qcow2 inside filesDir
+        val finalFile = getFinalImageFile()
+        if (finalFile.exists() && !finalFile.delete()) {
+            return UbuntuDownloadOutcome.Failed("Unable to replace existing disk at \${finalFile.absolutePath}")
+        }
+        if (!partFile.renameTo(finalFile)) {
+            return UbuntuDownloadOutcome.Failed("Failed moving verified image to \${finalFile.absolutePath}")
+        }
+
+        val registered = diskManager.registerVerifiedDisk(finalFile, FINAL_QCOW2_FILENAME)
+        if (registered.isFailure) {
+            return UbuntuDownloadOutcome.Failed(registered.exceptionOrNull()?.message ?: "Failed registering verified disk")
+        }
+
+        clearPendingMetadata()
+        return UbuntuDownloadOutcome.Completed(
+            diskStatus = registered.getOrThrow(),
+            verifiedSha256 = actualSha256
+        )
+    }
+}
+`,
+
+    [`app/src/main/java/${packagePath}/vm/CloudInitSeedGenerator.kt`]: `package ${packageName}.vm
+
+import android.content.Context
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.SecureRandom
+
+data class CloudInitSeedInfo(
+    val isoPath: String,
+    val username: String,
+    val password: String,
+    val hostname: String,
+    val isoSizeBytes: Long
+)
+
+class CloudInitSeedGenerator(private val context: Context) {
+    companion object {
+        private const val PREFS_NAME = "droidforge_cloud_init_prefs"
+        private const val KEY_INSTANCE_ID = "ci_instance_id"
+        private const val KEY_UBUNTU_PASSWORD = "ci_ubuntu_password"
+
+        const val SEED_ISO_FILENAME = "cloud-init-seed.iso"
+        const val VOLUME_LABEL = "CIDATA"
+        const val DEFAULT_USERNAME = "ubuntu"
+        const val DEFAULT_HOSTNAME = "droidforge-arm64"
+
+        private const val SECTOR_SIZE = 2048
+        private const val PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        private const val PASSWORD_LENGTH = 12
+
+        fun validateCidataIso(file: File): Boolean {
+            if (!file.exists() || !file.isFile || file.length() < 26L * SECTOR_SIZE) {
+                return false
+            }
+            val pvdOffset = 16L * SECTOR_SIZE
+            val svdOffset = 17L * SECTOR_SIZE
+            val buf = ByteArray(18 * SECTOR_SIZE)
+            FileInputStream(file).use { fis ->
+                var read = 0
+                while (read < buf.size) {
+                    val n = fis.read(buf, read, buf.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read < buf.size) return false
+            }
+
+            // PVD checks: type=1, magic="CD001", volume_id="CIDATA"
+            val p = pvdOffset.toInt()
+            if (buf[p] != 0x01.toByte()) return false
+            val pvdMagic = String(buf, p + 1, 5, Charsets.US_ASCII)
+            if (pvdMagic != "CD001") return false
+            val pvdLabel = String(buf, p + 40, 32, Charsets.US_ASCII).trim()
+            if (pvdLabel != VOLUME_LABEL) return false
+
+            // SVD (Joliet) checks: type=2, magic="CD001", escape="%/E"
+            val s = svdOffset.toInt()
+            if (buf[s] != 0x02.toByte()) return false
+            val svdMagic = String(buf, s + 1, 5, Charsets.US_ASCII)
+            if (svdMagic != "CD001") return false
+            return buf[s + 88] == 0x25.toByte() &&
+                buf[s + 89] == 0x2F.toByte() &&
+                buf[s + 90] == 0x45.toByte()
+        }
+
+        internal fun buildIso9660JolietBytes(
+            volumeLabel: String,
+            files: List<Pair<String, ByteArray>>
+        ): ByteArray {
+            val fileEntries = mutableListOf<Triple<String, ByteArray, Int>>()
+            var nextDataSector = 25 // Sectors 0..24 are system area, descriptors, path tables & root dirs
+            for ((name, content) in files) {
+                val sectorsNeeded = maxOf(1, (content.size + SECTOR_SIZE - 1) / SECTOR_SIZE)
+                fileEntries += Triple(name, content, nextDataSector)
+                nextDataSector += sectorsNeeded
+            }
+            val totalSectors = nextDataSector
+            val image = ByteArray(totalSectors * SECTOR_SIZE)
+
+            val pvdSector = 16
+            val svdSector = 17
+            val vdstSector = 18
+            val pvdLPathSector = 19
+            val pvdMPathSector = 20
+            val pvdRootSector = 21
+            val svdLPathSector = 22
+            val svdMPathSector = 23
+            val svdRootSector = 24
+
+            // Build PVD Root Directory
+            val pvdRootBytes = ByteArrayOutputStream()
+            writeDirRecord(pvdRootBytes, byteArrayOf(0x00), pvdRootSector, SECTOR_SIZE, isDir = true)
+            writeDirRecord(pvdRootBytes, byteArrayOf(0x01), pvdRootSector, SECTOR_SIZE, isDir = true)
+            for ((idx, entry) in fileEntries.withIndex()) {
+                val (name, content, lba) = entry
+                val dosName = toIsoLevel1Name(name, idx)
+                writeDirRecord(pvdRootBytes, dosName.toByteArray(Charsets.US_ASCII), lba, content.size, isDir = false)
+            }
+            val pvdRootRaw = pvdRootBytes.toByteArray()
+            System.arraycopy(pvdRootRaw, 0, image, pvdRootSector * SECTOR_SIZE, pvdRootRaw.size)
+
+            // Build SVD (Joliet) Root Directory with exact lowercase UTF-16BE filenames
+            val svdRootBytes = ByteArrayOutputStream()
+            writeDirRecord(svdRootBytes, byteArrayOf(0x00), svdRootSector, SECTOR_SIZE, isDir = true)
+            writeDirRecord(svdRootBytes, byteArrayOf(0x01), svdRootSector, SECTOR_SIZE, isDir = true)
+            for ((name, content, lba) in fileEntries) {
+                val jolietId = name.toByteArray(Charsets.UTF_16BE)
+                writeDirRecord(svdRootBytes, jolietId, lba, content.size, isDir = false)
+            }
+            val svdRootRaw = svdRootBytes.toByteArray()
+            System.arraycopy(svdRootRaw, 0, image, svdRootSector * SECTOR_SIZE, svdRootRaw.size)
+
+            // Write Path Tables (single root directory record = 10 bytes)
+            writePathTable(image, pvdLPathSector * SECTOR_SIZE, pvdRootSector, bigEndian = false)
+            writePathTable(image, pvdMPathSector * SECTOR_SIZE, pvdRootSector, bigEndian = true)
+            writePathTable(image, svdLPathSector * SECTOR_SIZE, svdRootSector, bigEndian = false)
+            writePathTable(image, svdMPathSector * SECTOR_SIZE, svdRootSector, bigEndian = true)
+
+            // Write PVD (Sector 16)
+            val pvdOff = pvdSector * SECTOR_SIZE
+            image[pvdOff] = 0x01
+            putAscii(image, pvdOff + 1, "CD001")
+            image[pvdOff + 6] = 0x01
+            fillAscii(image, pvdOff + 8, 32, "LINUX")
+            fillAscii(image, pvdOff + 40, 32, volumeLabel)
+            putBothEndian32(image, pvdOff + 80, totalSectors)
+            putBothEndian16(image, pvdOff + 120, 1) // Volume Set Size
+            putBothEndian16(image, pvdOff + 124, 1) // Volume Sequence Number
+            putBothEndian16(image, pvdOff + 128, SECTOR_SIZE) // Logical Block Size
+            putBothEndian32(image, pvdOff + 132, 10) // Path Table Size
+            putLe32(image, pvdOff + 140, pvdLPathSector)
+            putBe32(image, pvdOff + 148, pvdMPathSector)
+            val pvdRootRec = buildDirRecordBytes(byteArrayOf(0x00), pvdRootSector, SECTOR_SIZE, isDir = true)
+            System.arraycopy(pvdRootRec, 0, image, pvdOff + 156, 34)
+            fillAscii(image, pvdOff + 190, 128, volumeLabel)
+            fillAscii(image, pvdOff + 318, 128, "DROIDFORGE PRO")
+            fillAscii(image, pvdOff + 446, 128, "DROIDFORGE NOCLOUD GENERATOR")
+            fillAscii(image, pvdOff + 574, 128, "CLOUD-INIT NOCLOUD")
+            fillAscii(image, pvdOff + 702, 37, "")
+            fillAscii(image, pvdOff + 739, 37, "")
+            fillAscii(image, pvdOff + 776, 37, "")
+            putAscii(image, pvdOff + 813, "2026010100000000\\u0000")
+            putAscii(image, pvdOff + 830, "2026010100000000\\u0000")
+            putAscii(image, pvdOff + 847, "0000000000000000\\u0000")
+            putAscii(image, pvdOff + 864, "2026010100000000\\u0000")
+            image[pvdOff + 881] = 0x01 // File Structure Version
+
+            // Write SVD Joliet (Sector 17)
+            val svdOff = svdSector * SECTOR_SIZE
+            image[svdOff] = 0x02
+            putAscii(image, svdOff + 1, "CD001")
+            image[svdOff + 6] = 0x01
+            fillUtf16Be(image, svdOff + 8, 32, "LINUX")
+            fillUtf16Be(image, svdOff + 40, 32, volumeLabel)
+            putBothEndian32(image, svdOff + 80, totalSectors)
+            image[svdOff + 88] = 0x25 // '%'
+            image[svdOff + 89] = 0x2F // '/'
+            image[svdOff + 90] = 0x45 // 'E' (Joliet UCS-2 Level 3)
+            putBothEndian16(image, svdOff + 120, 1)
+            putBothEndian16(image, svdOff + 124, 1)
+            putBothEndian16(image, svdOff + 128, SECTOR_SIZE)
+            putBothEndian32(image, svdOff + 132, 10)
+            putLe32(image, svdOff + 140, svdLPathSector)
+            putBe32(image, svdOff + 148, svdMPathSector)
+            val svdRootRec = buildDirRecordBytes(byteArrayOf(0x00), svdRootSector, SECTOR_SIZE, isDir = true)
+            System.arraycopy(svdRootRec, 0, image, svdOff + 156, 34)
+            fillUtf16Be(image, svdOff + 190, 128, volumeLabel)
+            fillUtf16Be(image, svdOff + 318, 128, "DROIDFORGE PRO")
+            fillUtf16Be(image, svdOff + 446, 128, "DROIDFORGE NOCLOUD GENERATOR")
+            fillUtf16Be(image, svdOff + 574, 128, "CLOUD-INIT NOCLOUD")
+            putAscii(image, svdOff + 813, "2026010100000000\\u0000")
+            putAscii(image, svdOff + 830, "2026010100000000\\u0000")
+            putAscii(image, svdOff + 847, "0000000000000000\\u0000")
+            putAscii(image, svdOff + 864, "2026010100000000\\u0000")
+            image[svdOff + 881] = 0x01
+
+            // Write Volume Descriptor Set Terminator (Sector 18)
+            val termOff = vdstSector * SECTOR_SIZE
+            image[termOff] = 0xFF.toByte()
+            putAscii(image, termOff + 1, "CD001")
+            image[termOff + 6] = 0x01
+
+            // Copy file payload sectors
+            for ((_, content, lba) in fileEntries) {
+                System.arraycopy(content, 0, image, lba * SECTOR_SIZE, content.size)
+            }
+
+            return image
+        }
+
+        private fun toIsoLevel1Name(name: String, index: Int): String {
+            val cleaned = name.uppercase()
+                .replace('-', '_')
+                .replace(Regex("[^A-Z0-9_]"), "")
+                .take(8)
+                .ifEmpty { "FILE\$index" }
+            return "\$cleaned.;1"
+        }
+
+        private fun writeDirRecord(
+            out: ByteArrayOutputStream,
+            fileId: ByteArray,
+            lba: Int,
+            dataLen: Int,
+            isDir: Boolean
+        ) {
+            out.write(buildDirRecordBytes(fileId, lba, dataLen, isDir))
+        }
+
+        private fun buildDirRecordBytes(
+            fileId: ByteArray,
+            lba: Int,
+            dataLen: Int,
+            isDir: Boolean
+        ): ByteArray {
+            val padByte = if (fileId.size % 2 == 0) 1 else 0
+            val recLen = 33 + fileId.size + padByte
+            val rec = ByteArray(recLen)
+            rec[0] = recLen.toByte()
+            rec[1] = 0 // Extended attribute record length
+            putBothEndian32(rec, 2, lba)
+            putBothEndian32(rec, 10, dataLen)
+            // Recording date/time (2026-01-01 00:00:00 UTC)
+            rec[18] = (2026 - 1900).toByte()
+            rec[19] = 1
+            rec[20] = 1
+            rec[21] = 0
+            rec[22] = 0
+            rec[23] = 0
+            rec[24] = 0
+            rec[25] = if (isDir) 0x02 else 0x00
+            rec[26] = 0
+            rec[27] = 0
+            putBothEndian16(rec, 28, 1) // Volume Sequence Number
+            rec[32] = fileId.size.toByte()
+            System.arraycopy(fileId, 0, rec, 33, fileId.size)
+            return rec
+        }
+
+        private fun writePathTable(dest: ByteArray, offset: Int, rootLba: Int, bigEndian: Boolean) {
+            dest[offset] = 1 // Identifier length
+            dest[offset + 1] = 0 // Extended attribute length
+            if (bigEndian) {
+                putBe32(dest, offset + 2, rootLba)
+                dest[offset + 6] = 0
+                dest[offset + 7] = 1
+            } else {
+                putLe32(dest, offset + 2, rootLba)
+                dest[offset + 6] = 1
+                dest[offset + 7] = 0
+            }
+            dest[offset + 8] = 0x00 // Root identifier
+            dest[offset + 9] = 0x00 // Padding to even length
+        }
+
+        private fun putLe32(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            buf[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+
+        private fun putBe32(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = ((v ushr 24) and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 16) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 3] = (v and 0xFF).toByte()
+        }
+
+        private fun putBothEndian32(buf: ByteArray, off: Int, v: Int) {
+            putLe32(buf, off, v)
+            putBe32(buf, off + 4, v)
+        }
+
+        private fun putBothEndian16(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 3] = (v and 0xFF).toByte()
+        }
+
+        private fun putAscii(buf: ByteArray, off: Int, text: String) {
+            val bytes = text.toByteArray(Charsets.US_ASCII)
+            System.arraycopy(bytes, 0, buf, off, bytes.size)
+        }
+
+        private fun fillAscii(buf: ByteArray, off: Int, len: Int, text: String) {
+            for (i in 0 until len) buf[off + i] = 0x20 // ASCII space
+            val bytes = text.toByteArray(Charsets.US_ASCII)
+            val n = minOf(bytes.size, len)
+            System.arraycopy(bytes, 0, buf, off, n)
+        }
+
+        private fun fillUtf16Be(buf: ByteArray, off: Int, byteLen: Int, text: String) {
+            var idx = 0
+            while (idx + 1 < byteLen) {
+                buf[off + idx] = 0x00
+                buf[off + idx + 1] = 0x20
+                idx += 2
+            }
+            val bytes = text.toByteArray(Charsets.UTF_16BE)
+            val n = minOf(bytes.size, byteLen - (byteLen % 2))
+            System.arraycopy(bytes, 0, buf, off, n)
+        }
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val rng = SecureRandom()
+
+    private fun getOrCreateInstanceId(): String {
+        val existing = prefs.getString(KEY_INSTANCE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "droidforge-\${(1..8).map { "0123456789abcdef"[rng.nextInt(16)] }.joinToString("")}"
+        prefs.edit().putString(KEY_INSTANCE_ID, created).commit()
+        return created
+    }
+
+    private fun getOrCreatePassword(): String {
+        val existing = prefs.getString(KEY_UBUNTU_PASSWORD, null)
+        if (!existing.isNullOrBlank() && existing.length >= PASSWORD_LENGTH) return existing
+        val generated = buildString(PASSWORD_LENGTH) {
+            repeat(PASSWORD_LENGTH) {
+                append(PASSWORD_ALPHABET[rng.nextInt(PASSWORD_ALPHABET.length)])
+            }
+        }
+        prefs.edit().putString(KEY_UBUNTU_PASSWORD, generated).commit()
+        return generated
+    }
+
+    fun ensureSeedIso(): CloudInitSeedInfo {
+        val instanceId = getOrCreateInstanceId()
+        val password = getOrCreatePassword()
+
+        val metaData = buildString {
+            append("instance-id: ").append(instanceId).append('\\n')
+            append("local-hostname: ").append(DEFAULT_HOSTNAME).append('\\n')
+        }.toByteArray(Charsets.UTF_8)
+
+        val userData = buildString {
+            append("#cloud-config\\n")
+            append("users:\\n")
+            append("  - name: ").append(DEFAULT_USERNAME).append('\\n')
+            append("    sudo: ALL=(ALL) NOPASSWD:ALL\\n")
+            append("    groups: sudo\\n")
+            append("    shell: /bin/bash\\n")
+            append("    lock_passwd: false\\n")
+            append("    plain_text_passwd: \\"").append(password).append("\\"\\n")
+            append("ssh_pwauth: true\\n")
+            append("chpasswd:\\n")
+            append("  expire: false\\n")
+        }.toByteArray(Charsets.UTF_8)
+
+        val isoBytes = buildIso9660JolietBytes(
+            volumeLabel = VOLUME_LABEL,
+            files = listOf(
+                "meta-data" to metaData,
+                "user-data" to userData
+            )
+        )
+
+        val isoFile = File(context.filesDir, SEED_ISO_FILENAME)
+        val tmpFile = File(context.filesDir, "\$SEED_ISO_FILENAME.tmp")
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(isoBytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+        if (isoFile.exists()) isoFile.delete()
+        if (!tmpFile.renameTo(isoFile)) {
+            throw java.io.IOException("Failed writing cloud-init seed ISO to \${isoFile.absolutePath}")
+        }
+
+        return CloudInitSeedInfo(
+            isoPath = isoFile.absolutePath,
+            username = DEFAULT_USERNAME,
+            password = password,
+            hostname = DEFAULT_HOSTNAME,
+            isoSizeBytes = isoFile.length()
+        )
     }
 }
 `,
@@ -1143,6 +2030,7 @@ data class VmLaunchConfig(
     val initrdPath: String? = null,
     val kernelAppend: String = "console=ttyAMA0 root=/dev/vda1 rw",
     val biosPath: String? = null,
+    val seedIsoPath: String? = null,
     val enableNetworking: Boolean = ${config.enableNetworking},
     val useKvmIfAvailable: Boolean = ${config.accelerator === 'kvm'}
 )
@@ -1156,6 +2044,7 @@ sealed class QemuBinaryStatus {
 interface VmEventListener {
     fun onOutput(line: String, isError: Boolean)
     fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
+    fun onGuestConfirmed(pid: Int, qmpSummary: String?) {}
 }
 
 class GuestVmEngine(private val context: Context) {
@@ -1180,6 +2069,7 @@ class GuestVmEngine(private val context: Context) {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
     private val diskManager = DiskImageManager(context)
+    private val qmpLock = Any()
 
     @Volatile
     var currentPid: Int = -1
@@ -1207,6 +2097,10 @@ class GuestVmEngine(private val context: Context) {
         return nativeFileExistsExecutable(getNativeQemuBinaryPath())
     }
 
+    /**
+     * Executes the packaged QEMU binary with \`--version\` on the device CPU/linker
+     * so "READY" is only reported after genuine native execution succeeds.
+     */
     fun probeQemuBinary(): QemuBinaryStatus {
         val qemuBin = getNativeQemuBinaryPath()
         if (!nativeFileExistsExecutable(qemuBin)) {
@@ -1272,6 +2166,7 @@ class GuestVmEngine(private val context: Context) {
             args += listOf("-accel", "kvm")
             args += listOf("-cpu", "host")
         } else {
+            // QEMU 9.1.0 rejects -accel tcg,thread=multi on 32-bit hosts running 64-bit guests (TCG_OVERSIZED_GUEST)
             val tcgThreadMode = if (host64Bit) "multi" else "single"
             args += listOf("-accel", "tcg,thread=\$tcgThreadMode")
             args += listOf("-cpu", "cortex-a57")
@@ -1307,13 +2202,20 @@ class GuestVmEngine(private val context: Context) {
 
         args += listOf(
             "-drive", "if=none,id=hd0,file=\${config.diskPath},format=\${config.diskFormat}",
-            "-device", "virtio-blk-pci,drive=hd0"
+            "-device", "virtio-blk-pci,drive=hd0,bootindex=1"
         )
+
+        if (!config.seedIsoPath.isNullOrBlank() && File(config.seedIsoPath).exists()) {
+            args += listOf(
+                "-drive", "if=none,id=cidata,file=\${config.seedIsoPath},format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=cidata"
+            )
+        }
 
         if (config.enableNetworking) {
             args += listOf(
                 "-netdev", "user,id=net0",
-                "-device", "virtio-net-pci,netdev=net0"
+                "-device", "virtio-net-pci,netdev=net0,romfile="
             )
         }
 
@@ -1392,6 +2294,7 @@ class GuestVmEngine(private val context: Context) {
             listener.onStateChanged(true, pid, null)
             startProcessMonitor(pid, listener)
         } else {
+            // Drain any immediate execve/QEMU stderr before reporting exit
             val errOut = StringBuilder()
             val outRem = StringBuilder()
             drainStreams(listener, outRem, errOut)
@@ -1454,6 +2357,8 @@ class GuestVmEngine(private val context: Context) {
             val stdoutPartial = StringBuilder()
             val stderrPartial = StringBuilder()
             var lastRxTimeMs = System.currentTimeMillis()
+            var confirmedExecution = false
+            var lastQmpProbeMs = 0L
 
             try {
                 while (monitoring.get()) {
@@ -1489,6 +2394,20 @@ class GuestVmEngine(private val context: Context) {
                         listener.onStateChanged(false, -1, exitCode)
                         break
                     }
+
+                    if (!confirmedExecution && (now - lastQmpProbeMs >= 200L)) {
+                        lastQmpProbeMs = now
+                        val qmpFile = File(getQmpSocketPath())
+                        if (qmpFile.exists()) {
+                            val qmpReply = sendQmpCommand("query-status")
+                            if (qmpReply.contains("\\"return\\"") && !qmpReply.contains("\\"error\\"")) {
+                                confirmedExecution = true
+                                listener.onOutput("[QMP] Confirmed active VM: \$qmpReply", false)
+                                listener.onGuestConfirmed(pid, qmpReply)
+                            }
+                        }
+                    }
+
                     Thread.sleep(60)
                 }
             } catch (t: Throwable) {
@@ -1516,23 +2435,25 @@ class GuestVmEngine(private val context: Context) {
         if (!File(sockPath).exists()) {
             return "{\\"error\\":\\"QMP socket not created at \$sockPath\\"}"
         }
-        return try {
-            LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
-                socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
-                socket.soTimeout = 3000
-                val reader = BufferedReader(InputStreamReader(socket.inputStream))
-                val writer = socket.outputStream.bufferedWriter()
-                val greeting = reader.readLine()
-                writer.write("{\\"execute\\":\\"qmp_capabilities\\"}\\n")
-                writer.flush()
-                reader.readLine()
-                writer.write("{\\"execute\\":\\"\$executeCommand\\"}\\n")
-                writer.flush()
-                val response = reader.readLine() ?: ""
-                "greeting=\$greeting | response=\$response"
+        synchronized(qmpLock) {
+            return try {
+                LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+                    socket.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                    socket.soTimeout = 3000
+                    val reader = BufferedReader(InputStreamReader(socket.inputStream))
+                    val writer = socket.outputStream.bufferedWriter()
+                    val greeting = reader.readLine()
+                    writer.write("{\\"execute\\":\\"qmp_capabilities\\"}\\n")
+                    writer.flush()
+                    reader.readLine()
+                    writer.write("{\\"execute\\":\\"\$executeCommand\\"}\\n")
+                    writer.flush()
+                    val response = reader.readLine() ?: ""
+                    "greeting=\$greeting | response=\$response"
+                }
+            } catch (e: Exception) {
+                "{\\"error\\":\\"\${e.message}\\"}"
             }
-        } catch (e: Exception) {
-            "{\\"error\\":\\"\${e.message}\\"}"
         }
     }
 
@@ -1609,11 +2530,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import ${packageName}.vm.CloudInitSeedGenerator
 import ${packageName}.vm.DiskImageManager
 import ${packageName}.vm.DiskImportListener
 import ${packageName}.vm.DiskStatus
+import ${packageName}.vm.DownloadPhase
+import ${packageName}.vm.DownloadProgress
 import ${packageName}.vm.GuestVmEngine
+import ${packageName}.vm.PendingDownloadState
 import ${packageName}.vm.QemuBinaryStatus
+import ${packageName}.vm.UbuntuDownloadListener
+import ${packageName}.vm.UbuntuDownloadManager
+import ${packageName}.vm.UbuntuDownloadOutcome
 import ${packageName}.vm.VmEventListener
 import ${packageName}.vm.VmLaunchConfig
 import java.io.File
@@ -1623,32 +2551,48 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : ComponentActivity() {
     private lateinit var vmEngine: GuestVmEngine
     private lateinit var diskManager: DiskImageManager
+    private lateinit var downloadManager: UbuntuDownloadManager
+    private lateinit var cloudInitGenerator: CloudInitSeedGenerator
     private val workerExecutor = Executors.newCachedThreadPool()
     private val importCancelled = AtomicBoolean(false)
+    private val downloadPauseRequested = AtomicBoolean(false)
+    private val downloadCancelRequested = AtomicBoolean(false)
 
-    private fun extractAssetIfNeeded(assetPath: String, destFile: File) {
-        if (destFile.exists()) return
+    private fun extractAssetIfNeeded(assetPath: String, destFile: File, minExpectedBytes: Long = 1024L * 1024L) {
+        if (destFile.exists() && destFile.length() >= minExpectedBytes) return
+        val tmpFile = File(destFile.parentFile, "\${destFile.name}.tmp")
         try {
             assets.open(assetPath).use { input ->
-                destFile.outputStream().use { output ->
+                tmpFile.outputStream().use { output ->
                     input.copyTo(output)
+                    output.flush()
                 }
             }
+            if (tmpFile.exists() && tmpFile.length() >= minExpectedBytes) {
+                if (destFile.exists()) destFile.delete()
+                tmpFile.renameTo(destFile)
+            } else {
+                tmpFile.delete()
+            }
         } catch (_: Exception) {
-            // Optional asset may not be bundled in non-UEFI builds
+            tmpFile.delete()
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         vmEngine = GuestVmEngine(applicationContext)
         diskManager = DiskImageManager(applicationContext)
+        downloadManager = UbuntuDownloadManager(applicationContext)
+        cloudInitGenerator = CloudInitSeedGenerator(applicationContext)
         extractAssetIfNeeded("qemu/edk2-aarch64-code.fd", File(filesDir, "edk2-aarch64-code.fd"))
         enableEdgeToEdge()
 
         setContent {
             MaterialTheme {
-                var isRunning by remember { mutableStateOf(false) }
+                var isProcessAlive by remember { mutableStateOf(false) }
+                var isGuestRunning by remember { mutableStateOf(false) }
                 var activePid by remember { mutableIntStateOf(-1) }
                 var uartInput by remember { mutableStateOf("") }
                 val logs = remember { mutableStateListOf<String>() }
@@ -1660,6 +2604,12 @@ class MainActivity : ComponentActivity() {
                 var importFileName by remember { mutableStateOf("") }
                 var importCopiedBytes by remember { mutableLongStateOf(0L) }
                 var importTotalBytes by remember { mutableLongStateOf(-1L) }
+
+                var isDownloading by remember { mutableStateOf(false) }
+                var downloadProgress by remember {
+                    mutableStateOf(DownloadProgress(DownloadPhase.FETCHING_METADATA, 0L, -1L, 0L, -1L))
+                }
+                var pendingDownload by remember { mutableStateOf<PendingDownloadState?>(downloadManager.getPendingDownloadState()) }
 
                 val runtimeAbi = remember { vmEngine.getRuntimeAbi() }
                 val is64BitHost = remember { vmEngine.isHost64Bit() }
@@ -1683,7 +2633,10 @@ class MainActivity : ComponentActivity() {
 
                         override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {
                             runOnUiThread {
-                                isRunning = running
+                                isProcessAlive = running
+                                if (!running) {
+                                    isGuestRunning = false
+                                }
                                 activePid = pid
                                 if (!running && exitCode != null) {
                                     logs.add(0, "[QEMU] State -> STOPPED (exitCode=\$exitCode)")
@@ -1691,22 +2644,33 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+
+                        override fun onGuestConfirmed(pid: Int, qmpSummary: String?) {
+                            runOnUiThread {
+                                if (isProcessAlive && activePid == pid) {
+                                    isGuestRunning = true
+                                }
+                            }
+                        }
                     }
                 }
 
+                // Real startup verification of QEMU binary execution, disk state, and paused downloads
                 LaunchedEffect(Unit) {
                     workerExecutor.execute {
                         val probed = vmEngine.probeQemuBinary()
                         val resolvedDisk = diskManager.resolveActiveDisk()
+                        val pending = downloadManager.getPendingDownloadState()
                         runOnUiThread {
                             binaryStatus = probed
                             diskStatus = resolvedDisk
+                            pendingDownload = pending
                         }
                         when (probed) {
                             is QemuBinaryStatus.Ready ->
                                 appendLog("[HOST] Verified QEMU execution: \${probed.versionBanner}")
                             is QemuBinaryStatus.Failed ->
-                                appendLog("QEMU binary verification failed (\$runtimeAbi): \${probed.reason}", isError = true)
+                                appendLog("QEMU binary verification failed (\${runtimeAbi}): \${probed.reason}", isError = true)
                             QemuBinaryStatus.Checking -> Unit
                         }
                         when (resolvedDisk) {
@@ -1720,6 +2684,13 @@ class MainActivity : ComponentActivity() {
                                 appendLog("Disk image invalid (\${resolvedDisk.displayName}): \${resolvedDisk.reason}", isError = true)
                             DiskStatus.Missing -> Unit
                         }
+                        if (pending != null) {
+                            val totalDesc = if (pending.totalBytes > 0L) DiskImageManager.formatBytes(pending.totalBytes) else "unknown"
+                            appendLog(
+                                "[DOWNLOAD] Saved partial Ubuntu image: \${DiskImageManager.formatBytes(pending.bytesDownloaded)} / \$totalDesc. " +
+                                    "Tap 'Download Ubuntu ARM64' to resume."
+                            )
+                        }
                     }
                 }
 
@@ -1730,8 +2701,8 @@ class MainActivity : ComponentActivity() {
                         appendLog("[DISK] File selection cancelled.")
                         return@rememberLauncherForActivityResult
                     }
-                    if (isRunning || isImporting) {
-                        appendLog("Cannot import disk while VM is running or another import is active.", isError = true)
+                    if (isProcessAlive || isImporting || isDownloading) {
+                        appendLog("Cannot import disk while VM is active or download/import is running.", isError = true)
                         return@rememberLauncherForActivityResult
                     }
 
@@ -1775,13 +2746,87 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                fun startUbuntuDownload() {
+                    if (isProcessAlive || isImporting || isDownloading) return
+                    downloadPauseRequested.set(false)
+                    downloadCancelRequested.set(false)
+                    isDownloading = true
+                    downloadProgress = DownloadProgress(
+                        phase = DownloadPhase.FETCHING_METADATA,
+                        bytesDownloaded = pendingDownload?.bytesDownloaded ?: 0L,
+                        totalBytes = pendingDownload?.totalBytes ?: -1L,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L
+                    )
+                    appendLog("[DOWNLOAD] Requesting official Ubuntu 24.04 ARM64 image from \${UbuntuDownloadManager.CANONICAL_BASE_URL}")
+
+                    workerExecutor.execute {
+                        val outcome = downloadManager.downloadAndVerify(
+                            listener = object : UbuntuDownloadListener {
+                                override fun onProgress(progress: DownloadProgress) {
+                                    runOnUiThread {
+                                        downloadProgress = progress
+                                    }
+                                }
+                            },
+                            pauseRequested = downloadPauseRequested,
+                            cancelRequested = downloadCancelRequested
+                        )
+
+                        runOnUiThread {
+                            isDownloading = false
+                            when (outcome) {
+                                is UbuntuDownloadOutcome.Completed -> {
+                                    pendingDownload = null
+                                    diskStatus = outcome.diskStatus
+                                    appendLog(
+                                        "[DOWNLOAD] Verified SHA-256=\${outcome.verifiedSha256.take(16)}... & QCOW2 v\${outcome.diskStatus.qcow2Version} " +
+                                            "(\${DiskImageManager.formatBytes(outcome.diskStatus.fileSizeBytes)}) -> \${outcome.diskStatus.path}"
+                                    )
+                                }
+                                is UbuntuDownloadOutcome.Paused -> {
+                                    pendingDownload = downloadManager.getPendingDownloadState()
+                                    val totalText = if (outcome.totalBytes > 0L) DiskImageManager.formatBytes(outcome.totalBytes) else "unknown"
+                                    appendLog("[DOWNLOAD] Paused at \${DiskImageManager.formatBytes(outcome.bytesDownloaded)} / \$totalText (saved in app storage).")
+                                }
+                                UbuntuDownloadOutcome.Cancelled -> {
+                                    pendingDownload = null
+                                    diskStatus = diskManager.resolveActiveDisk()
+                                    appendLog("[DOWNLOAD] Cancelled and partial file removed.")
+                                }
+                                is UbuntuDownloadOutcome.Failed -> {
+                                    pendingDownload = downloadManager.getPendingDownloadState()
+                                    diskStatus = diskManager.resolveActiveDisk()
+                                    appendLog("Ubuntu download failed: \${outcome.reason}", isError = true)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 val binaryText = when (val b = binaryStatus) {
                     QemuBinaryStatus.Checking -> "Binary (\${vmEngine.getNativeQemuBinaryPath()}): CHECKING..."
                     is QemuBinaryStatus.Ready -> "Binary (\${vmEngine.getNativeQemuBinaryPath()}): READY (\${b.versionBanner})"
                     is QemuBinaryStatus.Failed -> "Binary (\${vmEngine.getNativeQemuBinaryPath()}): FAILED (\${b.reason})"
                 }
 
-                val diskText = if (isImporting) {
+                val diskText = if (isDownloading) {
+                    when (downloadProgress.phase) {
+                        DownloadPhase.FETCHING_METADATA ->
+                            "Disk (\${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): CONNECTING..."
+                        DownloadPhase.DOWNLOADING -> {
+                            val pct = if (downloadProgress.totalBytes > 0L) {
+                                ((downloadProgress.bytesDownloaded * 100L) / downloadProgress.totalBytes).coerceIn(0L, 100L)
+                            } else null
+                            val pctText = if (pct != null) "\$pct%" else DiskImageManager.formatBytes(downloadProgress.bytesDownloaded)
+                            "Disk (\${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): DOWNLOADING (\$pctText)"
+                        }
+                        DownloadPhase.VERIFYING_SHA256 ->
+                            "Disk (\${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): VERIFYING SHA-256..."
+                        DownloadPhase.VERIFYING_QCOW2 ->
+                            "Disk (\${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): VERIFYING QCOW2..."
+                    }
+                } else if (isImporting) {
                     val pct = if (importTotalBytes > 0L) {
                         ((importCopiedBytes * 100L) / importTotalBytes).coerceIn(0L, 100L)
                     } else null
@@ -1793,9 +2838,22 @@ class MainActivity : ComponentActivity() {
                             "Disk (\${d.displayName}): READY (\${DiskImageManager.formatBytes(d.fileSizeBytes)}, QCOW2 v\${d.qcow2Version})"
                         is DiskStatus.Invalid ->
                             "Disk (\${d.displayName}): INVALID (\${d.reason})"
-                        DiskStatus.Missing ->
-                            "Disk (ubuntu-24.04-arm64.qcow2): MISSING"
+                        DiskStatus.Missing -> {
+                            val p = pendingDownload
+                            if (p != null) {
+                                val totalDesc = if (p.totalBytes > 0L) DiskImageManager.formatBytes(p.totalBytes) else "unknown"
+                                "Disk (\${UbuntuDownloadManager.FINAL_QCOW2_FILENAME}): PAUSED (\${DiskImageManager.formatBytes(p.bytesDownloaded)} / \$totalDesc)"
+                            } else {
+                                "Disk (ubuntu-24.04-arm64.qcow2): MISSING"
+                            }
+                        }
                     }
+                }
+
+                val processText = when {
+                    !isProcessAlive -> "Process: STOPPED"
+                    isGuestRunning -> "Process: RUNNING (PID \$activePid)"
+                    else -> "Process: STARTING (PID \$activePid)"
                 }
 
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -1823,7 +2881,7 @@ class MainActivity : ComponentActivity() {
                             fontFamily = FontFamily.Monospace
                         )
                         Text(
-                            text = "Process: \${if (isRunning) "RUNNING (PID \$activePid)" else "STOPPED"}",
+                            text = processText,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )
@@ -1831,14 +2889,14 @@ class MainActivity : ComponentActivity() {
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                enabled = !isRunning && !isImporting,
+                                enabled = !isProcessAlive && !isImporting && !isDownloading,
                                 onClick = {
                                     val resolved = diskManager.resolveActiveDisk()
                                     diskStatus = resolved
                                     when (resolved) {
                                         DiskStatus.Missing -> {
                                             appendLog(
-                                                "Guest disk image not found. Tap 'Import Ubuntu Disk' to select a valid .qcow2 file.",
+                                                "Guest disk image not found. Tap 'Download Ubuntu ARM64' or 'Import Ubuntu Disk' first.",
                                                 isError = true
                                             )
                                         }
@@ -1850,13 +2908,34 @@ class MainActivity : ComponentActivity() {
                                         }
                                         is DiskStatus.Ready -> {
                                             workerExecutor.execute {
+                                                val hasBios = File(biosPath).exists() && File(biosPath).length() >= 1024L * 1024L
+                                                val hasKernel = File(kernelPath).exists() && File(initrdPath).exists()
+                                                if (!hasBios && !hasKernel) {
+                                                    appendLog(
+                                                        "Cannot boot Ubuntu ARM64: missing UEFI firmware (edk2-aarch64-code.fd) and kernel/initrd.",
+                                                        isError = true
+                                                    )
+                                                    return@execute
+                                                }
+                                                val seedPath = try {
+                                                    val seed = cloudInitGenerator.ensureSeedIso()
+                                                    appendLog(
+                                                        "[CLOUD-INIT] CIDATA seed ready (\${seed.isoSizeBytes} B) -> login: user='\${seed.username}' pass='\${seed.password}'"
+                                                    )
+                                                    seed.isoPath
+                                                } catch (e: Exception) {
+                                                    appendLog("Failed creating cloud-init seed ISO: \${e.message}", isError = true)
+                                                    null
+                                                }
                                                 vmEngine.startVirtualMachine(
                                                     VmLaunchConfig(
-                                                        ramMb = if (is64BitHost) 2048 else 512,
+                                                        cpuCores = if (is64BitHost) 4 else 2,
+                                                        ramMb = if (is64BitHost) 2048 else 768,
                                                         diskPath = resolved.path,
-                                                        kernelPath = if (File(kernelPath).exists()) kernelPath else null,
-                                                        initrdPath = if (File(initrdPath).exists()) initrdPath else null,
-                                                        biosPath = if (File(biosPath).exists()) biosPath else null
+                                                        kernelPath = if (hasKernel) kernelPath else null,
+                                                        initrdPath = if (hasKernel) initrdPath else null,
+                                                        biosPath = if (hasBios) biosPath else null,
+                                                        seedIsoPath = seedPath
                                                     ),
                                                     listener
                                                 )
@@ -1868,7 +2947,7 @@ class MainActivity : ComponentActivity() {
                                 Text("Start VM")
                             }
                             Button(
-                                enabled = isRunning,
+                                enabled = isProcessAlive,
                                 onClick = {
                                     workerExecutor.execute {
                                         vmEngine.stopVirtualMachine(listener = listener)
@@ -1878,14 +2957,19 @@ class MainActivity : ComponentActivity() {
                                 Text("Stop VM")
                             }
                             OutlinedButton(
-                                enabled = isRunning,
+                                enabled = isProcessAlive,
                                 onClick = {
                                     workerExecutor.execute {
                                         val status = vmEngine.sendQmpCommand("query-status")
                                         val stillAlive = vmEngine.isRunning()
                                         runOnUiThread {
-                                            isRunning = stillAlive
-                                            if (!stillAlive) activePid = -1
+                                            isProcessAlive = stillAlive
+                                            if (!stillAlive) {
+                                                isGuestRunning = false
+                                                activePid = -1
+                                            } else if (status.contains("\\"running\\"")) {
+                                                isGuestRunning = true
+                                            }
                                         }
                                         appendLog("[QMP] \$status", isError = status.contains("\\"error\\""))
                                     }
@@ -1896,20 +2980,81 @@ class MainActivity : ComponentActivity() {
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedButton(
-                                enabled = !isRunning && !isImporting,
+                                enabled = !isProcessAlive && !isImporting && !isDownloading,
                                 onClick = { importPickerLauncher.launch(arrayOf("*/*")) }
                             ) {
                                 Text("Import Ubuntu Disk")
+                            }
+                            Button(
+                                enabled = !isProcessAlive && !isImporting && !isDownloading,
+                                onClick = { startUbuntuDownload() }
+                            ) {
+                                Text("Download Ubuntu ARM64")
                             }
                             if (isImporting) {
                                 TextButton(onClick = { importCancelled.set(true) }) {
                                     Text("Cancel")
                                 }
+                            }
+                            if (isDownloading) {
+                                OutlinedButton(onClick = { downloadPauseRequested.set(true) }) {
+                                    Text("Pause")
+                                }
+                                TextButton(onClick = { downloadCancelRequested.set(true) }) {
+                                    Text("Cancel")
+                                }
+                            } else if (pendingDownload != null) {
+                                TextButton(onClick = {
+                                    downloadManager.discardPendingDownload()
+                                    pendingDownload = null
+                                    appendLog("[DOWNLOAD] Discarded partial download.")
+                                }) {
+                                    Text("Discard Partial")
+                                }
+                            }
+                        }
+
+                        if (isDownloading) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val p = downloadProgress
+                            if (p.totalBytes > 0L && (p.phase == DownloadPhase.DOWNLOADING || p.phase == DownloadPhase.VERIFYING_SHA256)) {
+                                val fraction = (p.bytesDownloaded.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                LinearProgressIndicator(
+                                    progress = { fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                val statusLine = if (p.phase == DownloadPhase.VERIFYING_SHA256) {
+                                    "Verifying SHA-256: \${DiskImageManager.formatBytes(p.bytesDownloaded)} / \${DiskImageManager.formatBytes(p.totalBytes)} (\${(fraction * 100).toInt()}%)"
+                                } else {
+                                    val speedStr = if (p.speedBytesPerSec > 0L) "\${DiskImageManager.formatBytes(p.speedBytesPerSec)}/s" else "--"
+                                    val etaStr = UbuntuDownloadManager.formatDuration(p.etaSeconds)
+                                    "\${DiskImageManager.formatBytes(p.bytesDownloaded)} / \${DiskImageManager.formatBytes(p.totalBytes)} (\${(fraction * 100).toInt()}%) | \$speedStr | ETA \$etaStr"
+                                }
+                                Text(
+                                    text = statusLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = when (p.phase) {
+                                        DownloadPhase.FETCHING_METADATA -> "Fetching Canonical SHA256SUMS and file metadata..."
+                                        DownloadPhase.DOWNLOADING -> "Downloading: \${DiskImageManager.formatBytes(p.bytesDownloaded)}"
+                                        DownloadPhase.VERIFYING_SHA256 -> "Verifying SHA-256..."
+                                        DownloadPhase.VERIFYING_QCOW2 -> "Verifying binary QCOW2 header..."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             }
                         }
 
@@ -1948,7 +3093,7 @@ class MainActivity : ComponentActivity() {
                                 singleLine = true
                             )
                             Button(
-                                enabled = isRunning && uartInput.isNotBlank(),
+                                enabled = isProcessAlive && uartInput.isNotBlank(),
                                 onClick = {
                                     val cmd = uartInput
                                     uartInput = ""
@@ -1959,8 +3104,11 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             val stillAlive = vmEngine.isRunning()
                                             runOnUiThread {
-                                                isRunning = stillAlive
-                                                if (!stillAlive) activePid = -1
+                                                isProcessAlive = stillAlive
+                                                if (!stillAlive) {
+                                                    isGuestRunning = false
+                                                    activePid = -1
+                                                }
                                             }
                                             appendLog("UART channel not ready or QEMU process exited.", isError = true)
                                         }
@@ -1990,6 +3138,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         importCancelled.set(true)
+        // Pause download cleanly so partial file remains resumable after app close
+        downloadPauseRequested.set(true)
         vmEngine.stopVirtualMachine(force = true)
         workerExecutor.shutdownNow()
     }
@@ -2000,16 +3150,20 @@ class MainActivity : ComponentActivity() {
 
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import ${packageName}.vm.CloudInitSeedGenerator
 import ${packageName}.vm.DiskImageManager
 import ${packageName}.vm.DiskImportListener
 import ${packageName}.vm.DiskStatus
 import ${packageName}.vm.GuestVmEngine
 import ${packageName}.vm.QemuBinaryStatus
+import ${packageName}.vm.UbuntuDownloadManager
 import ${packageName}.vm.VmEventListener
 import ${packageName}.vm.VmLaunchConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -2025,7 +3179,7 @@ class QemuNativeInstrumentationTest {
 
     private fun extractBiosIfPresent(context: android.content.Context): String? {
         val dest = File(context.filesDir, "edk2-aarch64-code.fd")
-        if (!dest.exists()) {
+        if (!dest.exists() || dest.length() < 1024L * 1024L) {
             try {
                 context.assets.open("qemu/edk2-aarch64-code.fd").use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
@@ -2034,7 +3188,7 @@ class QemuNativeInstrumentationTest {
                 return null
             }
         }
-        return if (dest.exists()) dest.absolutePath else null
+        return if (dest.exists() && dest.length() >= 1024L * 1024L) dest.absolutePath else null
     }
 
     @Test
@@ -2070,6 +3224,69 @@ class QemuNativeInstrumentationTest {
     }
 
     @Test
+    fun verifyCanonicalSha256SumsParsingAndHashVerification() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dlManager = UbuntuDownloadManager(context)
+
+        val sampleSums = """
+            50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e *noble-server-cloudimg-arm64.img
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *noble-server-cloudimg-amd64.img
+        """.trimIndent()
+
+        val parsed = UbuntuDownloadManager.parseSha256FromSums(sampleSums)
+        assertEquals("50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e", parsed)
+        assertNull(UbuntuDownloadManager.parseSha256FromSums(sampleSums, "nonexistent.img"))
+
+        val tempSample = File(context.cacheDir, "sha256-test-sample.bin")
+        try {
+            tempSample.writeBytes("droidforge-qemu-9.1-arm64".toByteArray(Charsets.UTF_8))
+            val digest1 = dlManager.computeFileSha256(tempSample)
+            assertEquals(64, digest1.length)
+            assertEquals(digest1, dlManager.computeFileSha256(tempSample))
+
+            // Mutate 1 byte and verify hash detects corruption
+            tempSample.writeBytes("droidforge-qemu-9.1-arm32".toByteArray(Charsets.UTF_8))
+            val digest2 = dlManager.computeFileSha256(tempSample)
+            assertNotEquals(digest1, digest2)
+        } finally {
+            tempSample.delete()
+        }
+    }
+
+    @Test
+    fun verifyCloudInitSeedIsoGenerationAndCidataHeader() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val generator = CloudInitSeedGenerator(context)
+        val first = generator.ensureSeedIso()
+        val isoFile = File(first.isoPath)
+
+        assertTrue("Seed ISO must exist at \${first.isoPath}", isoFile.exists())
+        assertTrue("Seed ISO must pass CIDATA ISO-9660 + Joliet validation", CloudInitSeedGenerator.validateCidataIso(isoFile))
+        assertEquals("ubuntu", first.username)
+        assertTrue("Generated password must be >= 12 chars", first.password.length >= 12)
+
+        val rawBytes = isoFile.readBytes()
+        val utf16UserData = "user-data".toByteArray(Charsets.UTF_16BE)
+        val utf16MetaData = "meta-data".toByteArray(Charsets.UTF_16BE)
+        assertTrue("ISO Joliet directory must include user-data", containsSubarray(rawBytes, utf16UserData))
+        assertTrue("ISO Joliet directory must include meta-data", containsSubarray(rawBytes, utf16MetaData))
+
+        val second = generator.ensureSeedIso()
+        assertEquals("Password must persist across repeated calls", first.password, second.password)
+    }
+
+    private fun containsSubarray(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || haystack.size < needle.size) return false
+        outer@ for (i in 0..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
+    @Test
     fun verifyDiskImportPersistenceAndMissingInvalidRejection() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val engine = GuestVmEngine(context)
@@ -2084,6 +3301,7 @@ class QemuNativeInstrumentationTest {
             override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
         }
 
+        // 1. Verify missing disk rejection without starting QEMU
         val missingPid = engine.startVirtualMachine(
             VmLaunchConfig(diskPath = File(context.cacheDir, "does-not-exist.qcow2").absolutePath),
             listener
@@ -2092,6 +3310,7 @@ class QemuNativeInstrumentationTest {
         assertFalse(engine.isRunning())
         assertTrue(logs.any { it.contains("Guest disk image not found") })
 
+        // 2. Verify invalid non-QCOW2 file rejection during import AND launch
         val fakeDisk = File(context.cacheDir, "fake-disk.qcow2")
         fakeDisk.writeText("THIS IS NOT A VALID QCOW2 FILE HEADER EVEN IF PADDED WITH EXTRA BYTES FOR TESTING PURPOSES 1234567890")
         try {
@@ -2109,6 +3328,7 @@ class QemuNativeInstrumentationTest {
             fakeDisk.delete()
         }
 
+        // 3. Verify genuine QCOW2 import preserves original file, emits progress, and persists across reopen
         val sourceDisk = File(context.cacheDir, "ubuntu-test-import.qcow2")
         if (sourceDisk.exists()) sourceDisk.delete()
         val (created, msg) = engine.createDiskImage(sourceDisk.absolutePath, 1)
@@ -2134,6 +3354,7 @@ class QemuNativeInstrumentationTest {
             assertTrue("Imported copy must exist in app filesDir", File(ready.path).exists())
             assertEquals(sourceDisk.length(), File(ready.path).length())
 
+            // Re-instantiate DiskImageManager to verify persistence across app restart
             val reopenedStatus = DiskImageManager(context).resolveActiveDisk()
             assertTrue("Expected DiskStatus.Ready after reopen, got \$reopenedStatus", reopenedStatus is DiskStatus.Ready)
             assertEquals(ready.path, (reopenedStatus as DiskStatus.Ready).path)
@@ -2155,8 +3376,10 @@ class QemuNativeInstrumentationTest {
         assertTrue("Failed to create test disk via qemu-img: \$msg", created)
 
         val biosPath = extractBiosIfPresent(context)
+        val seedInfo = CloudInitSeedGenerator(context).ensureSeedIso()
         val capturedOutput = Collections.synchronizedList(mutableListOf<String>())
         val qmpReadyLatch = CountDownLatch(1)
+        val guestConfirmedLatch = CountDownLatch(1)
 
         val listener = object : VmEventListener {
             override fun onOutput(line: String, isError: Boolean) {
@@ -2168,15 +3391,22 @@ class QemuNativeInstrumentationTest {
                     qmpReadyLatch.countDown()
                 }
             }
+
+            override fun onGuestConfirmed(pid: Int, qmpSummary: String?) {
+                guestConfirmedLatch.countDown()
+            }
         }
 
         val args = engine.buildQemuArguments(
             VmLaunchConfig(
                 cpuCores = 2,
                 ramMb = 2048,
-                diskPath = testDisk.absolutePath
+                diskPath = testDisk.absolutePath,
+                seedIsoPath = seedInfo.isoPath
             )
         ).toList()
+        assertTrue("Args must attach primary virtio-blk drive", args.any { it.contains("drive=hd0,bootindex=1") })
+        assertTrue("Args must attach cloud-init CIDATA drive", args.any { it.contains("id=cidata") })
         if (engine.isHost64Bit()) {
             assertTrue("64-bit host should enable tcg,thread=multi", args.contains("tcg,thread=multi"))
             assertTrue("64-bit host should allow 2048M RAM", args.contains("2048M"))
@@ -2191,6 +3421,7 @@ class QemuNativeInstrumentationTest {
             ramMb = 512,
             diskPath = testDisk.absolutePath,
             biosPath = biosPath,
+            seedIsoPath = seedInfo.isoPath,
             enableNetworking = true,
             useKvmIfAvailable = false
         )
@@ -2198,27 +3429,26 @@ class QemuNativeInstrumentationTest {
         try {
             val pid1 = engine.startVirtualMachine(config, listener)
             assertTrue("Expected real QEMU pid > 0, got \$pid1", pid1 > 0)
-            assertTrue("QEMU state latch should signal running", qmpReadyLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("QEMU state latch should signal starting", qmpReadyLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("QEMU monitor must confirm live QMP execution", guestConfirmedLatch.await(6, TimeUnit.SECONDS))
             assertTrue("nativeIsProcessAlive must report true for live QEMU process", engine.isRunning())
 
-            val qmpSock = File(engine.getQmpSocketPath())
-            val deadline = System.currentTimeMillis() + 5000L
-            while (!qmpSock.exists() && System.currentTimeMillis() < deadline) {
-                Thread.sleep(100)
-            }
-            assertTrue("QMP Unix socket must exist at \${qmpSock.absolutePath}", qmpSock.exists())
-
             val qmpStatus = engine.sendQmpCommand("query-status")
+            assertNotNull(qmpStatus)
             assertTrue(
                 "Expected real QMP JSON response containing return/QMP, got: \$qmpStatus",
                 qmpStatus.contains("QMP") && qmpStatus.contains("\\"return\\"") && !qmpStatus.contains("\\"error\\"")
             )
+
+            // Verify real stdout/stderr lines (Exec line + any firmware/serial output)
             assertTrue("Captured output should contain real execution/process lines", capturedOutput.isNotEmpty())
 
+            // Stop and verify termination
             engine.stopVirtualMachine(force = false, listener = listener)
             assertFalse("QEMU process must no longer be alive after stop", engine.isRunning())
             assertEquals(-1, engine.currentPid)
 
+            // Restart and verify a new PID is spawned
             val pid2 = engine.restartVirtualMachine(config, listener)
             assertTrue("Expected new real QEMU pid > 0 after restart, got \$pid2", pid2 > 0)
             assertNotEquals("Restarted QEMU must receive a new OS PID", pid1, pid2)
@@ -2233,22 +3463,35 @@ class QemuNativeInstrumentationTest {
     fun verifyRealArm64GuestBootUnameMWhenImagesPresent() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val diskStatus = DiskImageManager(context).resolveActiveDisk()
+        val biosPath = extractBiosIfPresent(context)
         val kernelFile = File(context.filesDir, "vmlinuz-arm64")
         val initrdFile = File(context.filesDir, "initrd-arm64")
 
+        // Executes full Ubuntu ARM64 boot whenever disk + (UEFI BIOS or kernel+initrd) are present
         assumeTrue(
-            "Skipping full Ubuntu guest boot test: import QCOW2 disk and push vmlinuz-arm64, initrd-arm64 to filesDir first",
-            diskStatus is DiskStatus.Ready && kernelFile.exists() && initrdFile.exists()
+            "Skipping full Ubuntu guest boot test: download or import QCOW2 disk and ensure edk2-aarch64-code.fd exists",
+            diskStatus is DiskStatus.Ready && (biosPath != null || (kernelFile.exists() && initrdFile.exists()))
         )
         val diskPath = (diskStatus as DiskStatus.Ready).path
+        val seedInfo = CloudInitSeedGenerator(context).ensureSeedIso()
 
         val engine = GuestVmEngine(context)
+        val uartLines = Collections.synchronizedList(mutableListOf<String>())
+        val loginPromptLatch = CountDownLatch(1)
+        val passwordPromptLatch = CountDownLatch(1)
         val shellPromptLatch = CountDownLatch(1)
         val unameLatch = CountDownLatch(1)
 
         val listener = object : VmEventListener {
             override fun onOutput(line: String, isError: Boolean) {
-                if (line.contains("login:") || line.contains("# ") || line.contains("$ ")) {
+                uartLines.add(line)
+                if (line.contains("login:")) {
+                    loginPromptLatch.countDown()
+                }
+                if (line.contains("Password:")) {
+                    passwordPromptLatch.countDown()
+                }
+                if (line.contains("# ") || line.contains("\$ ") || line.contains(":~\$")) {
                     shellPromptLatch.countDown()
                 }
                 if (line.trim() == "aarch64") {
@@ -2262,15 +3505,28 @@ class QemuNativeInstrumentationTest {
         try {
             val pid = engine.startVirtualMachine(
                 VmLaunchConfig(
+                    cpuCores = if (engine.isHost64Bit()) 4 else 2,
+                    ramMb = if (engine.isHost64Bit()) 2048 else 768,
                     diskPath = diskPath,
-                    kernelPath = kernelFile.absolutePath,
-                    initrdPath = initrdFile.absolutePath,
-                    biosPath = extractBiosIfPresent(context)
+                    kernelPath = if (kernelFile.exists()) kernelFile.absolutePath else null,
+                    initrdPath = if (initrdFile.exists()) initrdFile.absolutePath else null,
+                    biosPath = biosPath,
+                    seedIsoPath = seedInfo.isoPath
                 ),
                 listener
             )
             assertTrue("Guest boot requires pid > 0", pid > 0)
-            assertTrue("Timed out waiting for UART shell/login prompt", shellPromptLatch.await(180, TimeUnit.SECONDS))
+
+            val sawLoginOrShell = loginPromptLatch.await(240, TimeUnit.SECONDS) || shellPromptLatch.getCount() == 0L
+            assertTrue("Timed out waiting for Ubuntu UART login/shell prompt", sawLoginOrShell)
+
+            if (shellPromptLatch.getCount() > 0L) {
+                assertTrue("Failed sending cloud-init username over UART", engine.sendSerialCommand(seedInfo.username))
+                assertTrue("Timed out waiting for UART Password prompt", passwordPromptLatch.await(20, TimeUnit.SECONDS))
+                assertTrue("Failed sending cloud-init password over UART", engine.sendSerialCommand(seedInfo.password))
+                assertTrue("Timed out waiting for authenticated Ubuntu bash prompt", shellPromptLatch.await(30, TimeUnit.SECONDS))
+            }
+
             assertTrue("Failed to send uname -m over UART stdin", engine.sendSerialCommand("uname -m"))
             assertTrue("Expected guest uname -m UART output to contain aarch64", unameLatch.await(15, TimeUnit.SECONDS))
         } finally {
