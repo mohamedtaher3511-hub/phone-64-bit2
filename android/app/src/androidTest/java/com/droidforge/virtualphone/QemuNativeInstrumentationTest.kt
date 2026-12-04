@@ -83,8 +83,23 @@ class QemuNativeInstrumentationTest {
             }
         }
 
+        val args = engine.buildQemuArguments(
+            VmLaunchConfig(
+                cpuCores = 2,
+                ramMb = 2048,
+                diskPath = testDisk.absolutePath
+            )
+        ).toList()
+        if (engine.isHost64Bit()) {
+            assertTrue("64-bit host should enable tcg,thread=multi", args.contains("tcg,thread=multi"))
+            assertTrue("64-bit host should allow 2048M RAM", args.contains("2048M"))
+        } else {
+            assertTrue("32-bit host must use tcg,thread=single (TCG_OVERSIZED_GUEST)", args.contains("tcg,thread=single"))
+            assertTrue("32-bit host must clamp RAM <= 768M", args.contains("768M"))
+        }
+
         val config = VmLaunchConfig(
-            name = "DroidForge-Test-ARM64",
+            name = "DroidForge-Test-${engine.getRuntimeAbi()}",
             cpuCores = 2,
             ramMb = 512,
             diskPath = testDisk.absolutePath,

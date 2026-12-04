@@ -46,6 +46,8 @@ class MainActivity : ComponentActivity() {
                 var uartInput by remember { mutableStateOf("") }
                 val logs = remember { mutableStateListOf<String>() }
                 val qemuInstalled = remember { vmEngine.isQemuBinaryInstalled() }
+                val runtimeAbi = remember { vmEngine.getRuntimeAbi() }
+                val is64BitHost = remember { vmEngine.isHost64Bit() }
 
                 val diskPath = File(filesDir, "ubuntu-24.04-arm64.qcow2").absolutePath
                 val kernelPath = File(filesDir, "vmlinuz-arm64").absolutePath
@@ -78,6 +80,11 @@ class MainActivity : ComponentActivity() {
                         Text("DroidForge Pro — Native QEMU 9.1", style = MaterialTheme.typography.titleLarge)
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
+                            text = "Host ABI: $runtimeAbi (${if (is64BitHost) "64-bit" else "32-bit"}, ABIs=${vmEngine.getSupportedAbisSummary()})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
                             text = "Binary (${vmEngine.getNativeQemuBinaryPath()}): ${if (qemuInstalled) "READY" else "MISSING"}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
@@ -100,6 +107,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     vmEngine.startVirtualMachine(
                                         VmLaunchConfig(
+                                            ramMb = if (is64BitHost) 2048 else 512,
                                             diskPath = diskPath,
                                             kernelPath = if (File(kernelPath).exists()) kernelPath else null,
                                             initrdPath = if (File(initrdPath).exists()) initrdPath else null,

@@ -76,6 +76,10 @@ android.nonTransitiveRClass=true
 }
 
 val requireQemuBinary = (project.findProperty("REQUIRE_QEMU_BINARY") as? String) ?: "OFF"
+val targetAbi = ((project.findProperty("TARGET_ABI") as? String)?.trim()?.takeIf { it.isNotEmpty() }) ?: "arm64-v8a"
+if (targetAbi != "arm64-v8a" && targetAbi != "armeabi-v7a") {
+    throw GradleException("Unsupported TARGET_ABI='$targetAbi'. Expected 'arm64-v8a' or 'armeabi-v7a'.")
+}
 
 android {
     namespace = "${packageName}"
@@ -90,14 +94,15 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters.add("arm64-v8a")
+            abiFilters.clear()
+            abiFilters.add(targetAbi)
         }
 
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
                 arguments += "-DANDROID_STL=c++_shared"
-                arguments += "-DREQUIRE_QEMU_BINARY=$requireQemuBinary"
+                arguments += "-DREQUIRE_QEMU_BINARY=\$requireQemuBinary"
             }
         }
     }
@@ -155,18 +160,19 @@ dependencies {
     'app/src/main/cpp/CMakeLists.txt': `cmake_minimum_required(VERSION 3.22.1)
 project("qemu_native_bridge")
 
-option(REQUIRE_QEMU_BINARY "Require compiled libqemu-system-aarch64.so in jniLibs" OFF)
+option(REQUIRE_QEMU_BINARY "Require compiled libqemu-system-aarch64.so and libqemu-img.so in jniLibs" OFF)
 
 set(QEMU_PREBUILT_BIN "\${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/\${ANDROID_ABI}/libqemu-system-aarch64.so")
+set(QEMU_IMG_BIN "\${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/\${ANDROID_ABI}/libqemu-img.so")
 
-if(EXISTS "\${QEMU_PREBUILT_BIN}")
-    message(STATUS "Found compiled QEMU binary for \${ANDROID_ABI}: \${QEMU_PREBUILT_BIN}")
+if(EXISTS "\${QEMU_PREBUILT_BIN}" AND EXISTS "\${QEMU_IMG_BIN}")
+    message(STATUS "Found compiled QEMU binaries for \${ANDROID_ABI}: \${QEMU_PREBUILT_BIN}, \${QEMU_IMG_BIN}")
     add_library(qemu_system_aarch64 SHARED IMPORTED)
     set_target_properties(qemu_system_aarch64 PROPERTIES IMPORTED_LOCATION "\${QEMU_PREBUILT_BIN}")
 elseif(REQUIRE_QEMU_BINARY)
-    message(FATAL_ERROR "Missing compiled QEMU 9.1 binary for \${ANDROID_ABI} at \${QEMU_PREBUILT_BIN}. Run scripts/build-qemu-android.sh before building the APK.")
+    message(FATAL_ERROR "Missing compiled QEMU 9.1 binaries for \${ANDROID_ABI} at \${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/\${ANDROID_ABI}/. Run scripts/build-qemu-android.sh . \${ANDROID_ABI} before building the APK.")
 else()
-    message(WARNING "libqemu-system-aarch64.so not yet present at \${QEMU_PREBUILT_BIN}; run scripts/build-qemu-android.sh or CI workflow before packaging release APK.")
+    message(WARNING "QEMU prebuilts not yet present for \${ANDROID_ABI}; run scripts/build-qemu-android.sh or CI workflow before packaging release APK.")
 endif()
 
 add_library(
@@ -569,6 +575,8 @@ Java_${packagePath.replace(/\//g, '_')}_vm_GuestVmEngine_nativeStopQemu(
 import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Build
+import android.os.Process
 import android.util.Log
 import java.io.BufferedReader
 import java.io.File
@@ -598,6 +606,7 @@ interface VmEventListener {
 class GuestVmEngine(private val context: Context) {
     companion object {
         private const val TAG = "GuestVmEngine"
+        private const val MAX_ARM32_HOST_RAM_MB = 768
 
         init {
             System.loadLibrary("qemu_native_bridge")
@@ -618,6 +627,12 @@ class GuestVmEngine(private val context: Context) {
     @Volatile
     var currentPid: Int = -1
         private set
+
+    fun isHost64Bit(): Boolean = Process.is64Bit()
+
+    fun getRuntimeAbi(): String = if (isHost64Bit()) "arm64-v8a" else "armeabi-v7a"
+
+    fun getSupportedAbisSummary(): String = Build.SUPPORTED_ABIS.joinToString(", ")
 
     fun getNativeQemuBinaryPath(): String {
         return File(context.applicationInfo.nativeLibraryDir, "libqemu-system-aarch64.so").absolutePath
@@ -654,8 +669,9 @@ class GuestVmEngine(private val context: Context) {
 
     fun buildQemuArguments(config: VmLaunchConfig): Array<String> {
         val args = mutableListOf<String>()
+        val host64Bit = isHost64Bit()
         val kvmDevice = File("/dev/kvm")
-        val useKvm = config.useKvmIfAvailable && kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
+        val useKvm = host64Bit && config.useKvmIfAvailable && kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
 
         args += listOf("-name", config.name)
         args += listOf("-machine", "virt,gic-version=3")
@@ -663,12 +679,20 @@ class GuestVmEngine(private val context: Context) {
             args += listOf("-accel", "kvm")
             args += listOf("-cpu", "host")
         } else {
-            args += listOf("-accel", "tcg,thread=multi")
+            val tcgThreadMode = if (host64Bit) "multi" else "single"
+            args += listOf("-accel", "tcg,thread=\$tcgThreadMode")
             args += listOf("-cpu", "cortex-a57")
         }
 
-        args += listOf("-smp", config.cpuCores.coerceIn(1, 8).toString())
-        args += listOf("-m", "\${config.ramMb.coerceAtLeast(256)}M")
+        val effectiveCores = config.cpuCores.coerceIn(1, 8)
+        val effectiveRamMb = if (host64Bit) {
+            config.ramMb.coerceAtLeast(256)
+        } else {
+            config.ramMb.coerceIn(256, MAX_ARM32_HOST_RAM_MB)
+        }
+
+        args += listOf("-smp", effectiveCores.toString())
+        args += listOf("-m", "\${effectiveRamMb}M")
         args += listOf("-nographic")
         args += listOf("-serial", "stdio")
         args += listOf("-qmp", "unix:\${getQmpSocketPath()},server=on,wait=off")
@@ -719,6 +743,14 @@ class GuestVmEngine(private val context: Context) {
 
         val qmpSocket = File(getQmpSocketPath())
         if (qmpSocket.exists()) qmpSocket.delete()
+
+        if (!isHost64Bit()) {
+            val clamped = config.ramMb.coerceIn(256, MAX_ARM32_HOST_RAM_MB)
+            listener.onOutput(
+                "[HOST] 32-bit \${getRuntimeAbi()} userspace (ABIs: \${getSupportedAbisSummary()}): using TCG thread=single, RAM capped at \${clamped}M.",
+                false
+            )
+        }
 
         val args = buildQemuArguments(config)
         Log.i(TAG, "Starting \$qemuBin \${args.joinToString(" ")}")
@@ -926,6 +958,8 @@ class MainActivity : ComponentActivity() {
                 var uartInput by remember { mutableStateOf("") }
                 val logs = remember { mutableStateListOf<String>() }
                 val qemuInstalled = remember { vmEngine.isQemuBinaryInstalled() }
+                val runtimeAbi = remember { vmEngine.getRuntimeAbi() }
+                val is64BitHost = remember { vmEngine.isHost64Bit() }
 
                 val diskPath = File(filesDir, "ubuntu-24.04-arm64.qcow2").absolutePath
                 val kernelPath = File(filesDir, "vmlinuz-arm64").absolutePath
@@ -958,6 +992,11 @@ class MainActivity : ComponentActivity() {
                         Text("DroidForge Pro — Native QEMU 9.1", style = MaterialTheme.typography.titleLarge)
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
+                            text = "Host ABI: \$runtimeAbi (\${if (is64BitHost) "64-bit" else "32-bit"}, ABIs=\${vmEngine.getSupportedAbisSummary()})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
                             text = "Binary (\${vmEngine.getNativeQemuBinaryPath()}): \${if (qemuInstalled) "READY" else "MISSING"}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
@@ -980,6 +1019,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     vmEngine.startVirtualMachine(
                                         VmLaunchConfig(
+                                            ramMb = if (is64BitHost) 2048 else 512,
                                             diskPath = diskPath,
                                             kernelPath = if (File(kernelPath).exists()) kernelPath else null,
                                             initrdPath = if (File(initrdPath).exists()) initrdPath else null,
@@ -1136,8 +1176,23 @@ class QemuNativeInstrumentationTest {
             }
         }
 
+        val args = engine.buildQemuArguments(
+            VmLaunchConfig(
+                cpuCores = 2,
+                ramMb = 2048,
+                diskPath = testDisk.absolutePath
+            )
+        ).toList()
+        if (engine.isHost64Bit()) {
+            assertTrue("64-bit host should enable tcg,thread=multi", args.contains("tcg,thread=multi"))
+            assertTrue("64-bit host should allow 2048M RAM", args.contains("2048M"))
+        } else {
+            assertTrue("32-bit host must use tcg,thread=single (TCG_OVERSIZED_GUEST)", args.contains("tcg,thread=single"))
+            assertTrue("32-bit host must clamp RAM <= 768M", args.contains("768M"))
+        }
+
         val config = VmLaunchConfig(
-            name = "DroidForge-Test-ARM64",
+            name = "DroidForge-Test-\${engine.getRuntimeAbi()}",
             cpuCores = 2,
             ramMb = 512,
             diskPath = testDisk.absolutePath,
@@ -1234,15 +1289,52 @@ class QemuNativeInstrumentationTest {
 set -Eeuo pipefail
 
 # Reproducible Android NDK cross-compilation script for official QEMU 9.1.0 (aarch64-softmmu)
-# Target Android ABI: arm64-v8a (API 29+)
+# Supported Android ABIs:
+#   - arm64-v8a    (64-bit Android, API 29+, /system/bin/linker64) [default]
+#   - armeabi-v7a  (32-bit Android, API 29+, /system/bin/linker)
 
 ROOT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="\${1:-$ROOT_DIR}"
-BUILD_DIR="\${BUILD_DIR:-$ROOT_DIR/.qemu-build-arm64}"
+TARGET_ABI="\${2:-\${TARGET_ABI:-arm64-v8a}}"
+
+case "$TARGET_ABI" in
+  arm64-v8a)
+    ABI_DIR_TAG="arm64"
+    NDK_TRIPLE="aarch64-linux-android"
+    AUTOTOOLS_HOST="aarch64-linux-android"
+    QEMU_CROSS_PREFIX="aarch64-linux-android-"
+    MESON_CPU_FAMILY="aarch64"
+    MESON_CPU="aarch64"
+    ARCH_CFLAGS=""
+    ARCH_LDFLAGS=""
+    ELF_CLASS_EXPECTED="ELF64"
+    ELF_MACHINE_EXPECTED="AArch64"
+    ANDROID_LINKER_EXPECTED="/system/bin/linker64"
+    ;;
+  armeabi-v7a)
+    ABI_DIR_TAG="armeabi-v7a"
+    NDK_TRIPLE="armv7a-linux-androideabi"
+    AUTOTOOLS_HOST="arm-linux-androideabi"
+    QEMU_CROSS_PREFIX="arm-linux-androideabi-"
+    MESON_CPU_FAMILY="arm"
+    MESON_CPU="armv7a"
+    ARCH_CFLAGS="-march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3-d16"
+    ARCH_LDFLAGS=""
+    ELF_CLASS_EXPECTED="ELF32"
+    ELF_MACHINE_EXPECTED="ARM"
+    ANDROID_LINKER_EXPECTED="/system/bin/linker"
+    ;;
+  *)
+    echo "ERROR: Unsupported TARGET_ABI='$TARGET_ABI'. Expected 'arm64-v8a' or 'armeabi-v7a'." >&2
+    exit 1
+    ;;
+esac
+
+BUILD_DIR="\${BUILD_DIR:-$ROOT_DIR/.qemu-build-\${ABI_DIR_TAG}}"
 SYSROOT="$BUILD_DIR/sysroot"
 SRC_DIR="$BUILD_DIR/src"
 CROSS_BIN="$BUILD_DIR/cross-bin"
-JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a"
+JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs/$TARGET_ABI"
 ASSETS_QEMU_DIR="$ANDROID_DIR/app/src/main/assets/qemu"
 
 QEMU_VERSION="9.1.0"
@@ -1296,8 +1388,8 @@ if [[ ! -d "$TOOLCHAIN" ]]; then
   exit 1
 fi
 
-TARGET_CC="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang"
-TARGET_CXX="$TOOLCHAIN/bin/aarch64-linux-android\${API_LEVEL}-clang++"
+TARGET_CC="$TOOLCHAIN/bin/\${NDK_TRIPLE}\${API_LEVEL}-clang"
+TARGET_CXX="$TOOLCHAIN/bin/\${NDK_TRIPLE}\${API_LEVEL}-clang++"
 NDK_AR="$TOOLCHAIN/bin/llvm-ar"
 NDK_RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
 NDK_STRIP="$TOOLCHAIN/bin/llvm-strip"
@@ -1312,6 +1404,12 @@ for tool in "$TARGET_CC" "$TARGET_CXX" "$NDK_AR" "$NDK_RANLIB" "$NDK_STRIP" "$ND
   fi
 done
 
+if [[ "$TARGET_ABI" == "armeabi-v7a" ]]; then
+  if "$TARGET_CC" -march=armv7-a -x c - -latomic -o /dev/null <<<'int main(void){return 0;}' 2>/dev/null; then
+    ARCH_LDFLAGS="-latomic"
+  fi
+fi
+
 mkdir -p "$BUILD_DIR" "$SYSROOT/lib/pkgconfig" "$SRC_DIR" "$CROSS_BIN" "$JNILIBS_DIR" "$ASSETS_QEMU_DIR"
 
 ANDROID_PKG_CONFIG="$BUILD_DIR/android-pkg-config"
@@ -1325,16 +1423,17 @@ exec pkg-config "\\$@"
 EOF
 chmod +x "$ANDROID_PKG_CONFIG"
 
-ln -sf "$TARGET_CC" "$CROSS_BIN/aarch64-linux-android-cc"
-ln -sf "$TARGET_CC" "$CROSS_BIN/aarch64-linux-android-gcc"
-ln -sf "$TARGET_CXX" "$CROSS_BIN/aarch64-linux-android-cxx"
-ln -sf "$TARGET_CXX" "$CROSS_BIN/aarch64-linux-android-g++"
-ln -sf "$NDK_AR" "$CROSS_BIN/aarch64-linux-android-ar"
-ln -sf "$NDK_RANLIB" "$CROSS_BIN/aarch64-linux-android-ranlib"
-ln -sf "$NDK_STRIP" "$CROSS_BIN/aarch64-linux-android-strip"
-ln -sf "$NDK_NM" "$CROSS_BIN/aarch64-linux-android-nm"
-ln -sf "$NDK_OBJCOPY" "$CROSS_BIN/aarch64-linux-android-objcopy"
-ln -sf "$ANDROID_PKG_CONFIG" "$CROSS_BIN/aarch64-linux-android-pkg-config"
+PREFIX_NO_DASH="\${QEMU_CROSS_PREFIX%-}"
+ln -sf "$TARGET_CC" "$CROSS_BIN/\${PREFIX_NO_DASH}-cc"
+ln -sf "$TARGET_CC" "$CROSS_BIN/\${PREFIX_NO_DASH}-gcc"
+ln -sf "$TARGET_CXX" "$CROSS_BIN/\${PREFIX_NO_DASH}-cxx"
+ln -sf "$TARGET_CXX" "$CROSS_BIN/\${PREFIX_NO_DASH}-g++"
+ln -sf "$NDK_AR" "$CROSS_BIN/\${PREFIX_NO_DASH}-ar"
+ln -sf "$NDK_RANLIB" "$CROSS_BIN/\${PREFIX_NO_DASH}-ranlib"
+ln -sf "$NDK_STRIP" "$CROSS_BIN/\${PREFIX_NO_DASH}-strip"
+ln -sf "$NDK_NM" "$CROSS_BIN/\${PREFIX_NO_DASH}-nm"
+ln -sf "$NDK_OBJCOPY" "$CROSS_BIN/\${PREFIX_NO_DASH}-objcopy"
+ln -sf "$ANDROID_PKG_CONFIG" "$CROSS_BIN/\${PREFIX_NO_DASH}-pkg-config"
 
 NATIVE_FILE="$BUILD_DIR/linux-host-native.txt"
 cat > "$NATIVE_FILE" <<EOF
@@ -1346,7 +1445,27 @@ strip = 'strip'
 pkgconfig = 'pkg-config'
 EOF
 
-CROSS_FILE="$BUILD_DIR/android-aarch64-cross.txt"
+if [[ -n "$ARCH_CFLAGS" ]]; then
+  MESON_ARCH_CFLAGS_ARRAY=""
+  for flag in $ARCH_CFLAGS; do
+    MESON_ARCH_CFLAGS_ARRAY+="'$flag', "
+  done
+  MESON_C_ARGS="['-O2', '-fPIC', \${MESON_ARCH_CFLAGS_ARRAY}'-I$SYSROOT/include']"
+else
+  MESON_C_ARGS="['-O2', '-fPIC', '-I$SYSROOT/include']"
+fi
+
+if [[ -n "$ARCH_LDFLAGS" ]]; then
+  MESON_ARCH_LDFLAGS_ARRAY=""
+  for flag in $ARCH_LDFLAGS; do
+    MESON_ARCH_LDFLAGS_ARRAY+="'$flag', "
+  done
+  MESON_LINK_ARGS="[\${MESON_ARCH_LDFLAGS_ARRAY}'-L$SYSROOT/lib']"
+else
+  MESON_LINK_ARGS="['-L$SYSROOT/lib']"
+fi
+
+CROSS_FILE="$BUILD_DIR/android-\${ABI_DIR_TAG}-cross.txt"
 cat > "$CROSS_FILE" <<EOF
 [binaries]
 c = '$TARGET_CC'
@@ -1357,15 +1476,15 @@ nm = '$NDK_NM'
 pkgconfig = '$ANDROID_PKG_CONFIG'
 
 [built-in options]
-c_args = ['-O2', '-fPIC', '-I$SYSROOT/include']
-cpp_args = ['-O2', '-fPIC', '-I$SYSROOT/include']
-c_link_args = ['-L$SYSROOT/lib']
-cpp_link_args = ['-L$SYSROOT/lib']
+c_args = $MESON_C_ARGS
+cpp_args = $MESON_C_ARGS
+c_link_args = $MESON_LINK_ARGS
+cpp_link_args = $MESON_LINK_ARGS
 
 [host_machine]
 system = 'android'
-cpu_family = 'aarch64'
-cpu = 'aarch64'
+cpu_family = '$MESON_CPU_FAMILY'
+cpu = '$MESON_CPU'
 endian = 'little'
 
 [properties]
@@ -1390,7 +1509,7 @@ download_and_extract() {
   fi
 }
 
-verify_static_aarch64_archive() {
+verify_static_target_archive() {
   local lib_path="$1"
   local pkg_name="\${2:-}"
   if [[ ! -f "$lib_path" ]]; then
@@ -1408,7 +1527,10 @@ verify_static_aarch64_archive() {
   (
     cd "$tmp_verify"
     "$NDK_AR" x "$lib_path" "$first_obj"
-    "$NDK_READELF" -h "$first_obj" | grep -q "AArch64"
+    local hdr
+    hdr="$("$NDK_READELF" -h "$first_obj")"
+    echo "$hdr" | grep -q "$ELF_CLASS_EXPECTED"
+    echo "$hdr" | grep -q "$ELF_MACHINE_EXPECTED"
     rm -f "$tmp_verify/$first_obj"
   )
   if [[ -n "$pkg_name" ]]; then
@@ -1416,16 +1538,18 @@ verify_static_aarch64_archive() {
   fi
 }
 
+COMMON_CFLAGS="-O2 -fPIC\${ARCH_CFLAGS:+ $ARCH_CFLAGS}"
+
 if [[ ! -f "$SYSROOT/lib/libz.a" ]]; then
   download_and_extract "zlib" "https://github.com/madler/zlib/releases/download/v\${ZLIB_VERSION}/zlib-\${ZLIB_VERSION}.tar.gz"
   (
     cd "$SRC_DIR/zlib"
-    export CC="$TARGET_CC" AR="$NDK_AR" RANLIB="$NDK_RANLIB" CFLAGS="-O2 -fPIC"
-    CHOST=aarch64-linux-android ./configure --prefix="$SYSROOT" --static
+    export CC="$TARGET_CC" AR="$NDK_AR" RANLIB="$NDK_RANLIB" CFLAGS="$COMMON_CFLAGS"
+    CHOST="$AUTOTOOLS_HOST" ./configure --prefix="$SYSROOT" --static
     make -j"$JOBS" && make install
   )
 fi
-verify_static_aarch64_archive "$SYSROOT/lib/libz.a" "zlib"
+verify_static_target_archive "$SYSROOT/lib/libz.a" "zlib"
 
 if [[ ! -f "$SYSROOT/lib/libffi.a" ]]; then
   download_and_extract "libffi" "https://github.com/libffi/libffi/releases/download/v\${LIBFFI_VERSION}/libffi-\${LIBFFI_VERSION}.tar.gz"
@@ -1433,23 +1557,23 @@ if [[ ! -f "$SYSROOT/lib/libffi.a" ]]; then
     cd "$SRC_DIR/libffi"
     sed -i 's/\`$CC[^\`]*-print-multi-os-directory\`/./g' configure
     export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP"
-    export CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC"
-    ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --libdir="$SYSROOT/lib" --enable-static --disable-shared --disable-docs --with-pic
+    export CFLAGS="$COMMON_CFLAGS" CXXFLAGS="$COMMON_CFLAGS"
+    ./configure --host="$AUTOTOOLS_HOST" --prefix="$SYSROOT" --libdir="$SYSROOT/lib" --enable-static --disable-shared --disable-docs --with-pic
     make -j"$JOBS" && make install
   )
 fi
-verify_static_aarch64_archive "$SYSROOT/lib/libffi.a" "libffi"
+verify_static_target_archive "$SYSROOT/lib/libffi.a" "libffi"
 
 if [[ ! -f "$SYSROOT/lib/libpcre2-8.a" ]]; then
   download_and_extract "pcre2" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-\${PCRE2_VERSION}/pcre2-\${PCRE2_VERSION}.tar.gz"
   (
     cd "$SRC_DIR/pcre2"
-    export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP" CFLAGS="-O2 -fPIC"
-    ./configure --host=aarch64-linux-android --prefix="$SYSROOT" --libdir="$SYSROOT/lib" --enable-static --disable-shared --enable-pcre2-8 --disable-pcre2grep-jit --with-pic
+    export CC="$TARGET_CC" CXX="$TARGET_CXX" AR="$NDK_AR" RANLIB="$NDK_RANLIB" STRIP="$NDK_STRIP" CFLAGS="$COMMON_CFLAGS"
+    ./configure --host="$AUTOTOOLS_HOST" --prefix="$SYSROOT" --libdir="$SYSROOT/lib" --enable-static --disable-shared --enable-pcre2-8 --disable-pcre2grep-jit --with-pic
     make -j"$JOBS" && make install
   )
 fi
-verify_static_aarch64_archive "$SYSROOT/lib/libpcre2-8.a" "libpcre2-8"
+verify_static_target_archive "$SYSROOT/lib/libpcre2-8.a" "libpcre2-8"
 
 unset CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS PKG_CONFIG_PATH
 
@@ -1460,16 +1584,20 @@ if [[ ! -f "$SYSROOT/lib/libglib-2.0.a" ]]; then
   ninja -C "$BUILD_DIR/build-glib" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-glib"
 fi
-verify_static_aarch64_archive "$SYSROOT/lib/libglib-2.0.a" "glib-2.0"
+verify_static_target_archive "$SYSROOT/lib/libglib-2.0.a" "glib-2.0"
 
 if [[ ! -f "$SYSROOT/lib/libpixman-1.a" ]]; then
   download_and_extract "pixman" "https://www.cairographics.org/releases/pixman-\${PIXMAN_VERSION}.tar.gz"
   rm -rf "$BUILD_DIR/build-pixman"
-  meson setup "$BUILD_DIR/build-pixman" "$SRC_DIR/pixman" --native-file "$NATIVE_FILE" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --libdir=lib --default-library=static -Dlibpng=disabled -Dtests=disabled -Dopenmp=disabled
+  PIXMAN_EXTRA_OPTS=()
+  if [[ "$TARGET_ABI" == "armeabi-v7a" ]]; then
+    PIXMAN_EXTRA_OPTS+=(-Darm-simd=disabled -Dneon=disabled -Diwmmxt=disabled)
+  fi
+  meson setup "$BUILD_DIR/build-pixman" "$SRC_DIR/pixman" --native-file "$NATIVE_FILE" --cross-file "$CROSS_FILE" --prefix="$SYSROOT" --libdir=lib --default-library=static -Dlibpng=disabled -Dtests=disabled -Dopenmp=disabled "\${PIXMAN_EXTRA_OPTS[@]}"
   ninja -C "$BUILD_DIR/build-pixman" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-pixman"
 fi
-verify_static_aarch64_archive "$SYSROOT/lib/libpixman-1.a" "pixman-1"
+verify_static_target_archive "$SYSROOT/lib/libpixman-1.a" "pixman-1"
 
 if [[ ! -f "$SYSROOT/lib/libslirp.a" ]]; then
   download_and_extract "libslirp" "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v\${LIBSLIRP_VERSION}/libslirp-v\${LIBSLIRP_VERSION}.tar.gz"
@@ -1478,7 +1606,7 @@ if [[ ! -f "$SYSROOT/lib/libslirp.a" ]]; then
   ninja -C "$BUILD_DIR/build-slirp" -j"$JOBS"
   meson install -C "$BUILD_DIR/build-slirp"
 fi
-verify_static_aarch64_archive "$SYSROOT/lib/libslirp.a" "slirp"
+verify_static_target_archive "$SYSROOT/lib/libslirp.a" "slirp"
 
 download_and_extract "qemu" "$QEMU_URL" "$QEMU_SHA256"
 
@@ -1646,11 +1774,13 @@ void verify_v9fs_stat_dotl_with_bionic_macros(const struct stat *stbuf, V9fsStat
     v9->v9_st_ctime_nsec = (uint64_t)stbuf->st_ctime_nsec;
 }
 EOF
-"$TARGET_CC" -Wall -Wextra -Werror -fsyntax-only -I"$VERIFY_9P_DIR" "$VERIFY_9P_DIR/check_9p_bionic.c"
+"$TARGET_CC" $ARCH_CFLAGS -Wall -Wextra -Werror -fsyntax-only -I"$VERIFY_9P_DIR" "$VERIFY_9P_DIR/check_9p_bionic.c"
 
 QEMU_BUILD="$BUILD_DIR/build-qemu"
 rm -rf "$QEMU_BUILD"
 mkdir -p "$QEMU_BUILD"
+QEMU_EXTRA_CFLAGS="-O2 -fPIE\${ARCH_CFLAGS:+ $ARCH_CFLAGS} -I$SYSROOT/include"
+QEMU_EXTRA_LDFLAGS="-pie -L$SYSROOT/lib\${ARCH_LDFLAGS:+ $ARCH_LDFLAGS}"
 (
   cd "$QEMU_BUILD"
   export PATH="$CROSS_BIN:$PATH"
@@ -1659,18 +1789,18 @@ mkdir -p "$QEMU_BUILD"
   unset PKG_CONFIG_PATH
 
   "$SRC_DIR/qemu/configure" \\
-    --cross-prefix=aarch64-linux-android- \\
+    --cross-prefix="$QEMU_CROSS_PREFIX" \\
     --cc="$TARGET_CC" --cxx="$TARGET_CXX" --host-cc=gcc \\
     --prefix="$SYSROOT/qemu-out" \\
     --target-list=aarch64-softmmu \\
     --with-coroutine=sigaltstack \\
     --enable-tcg --enable-tools --enable-slirp --enable-fdt=internal \\
     --disable-kvm --disable-sdl --disable-gtk --disable-dbus-display --disable-curses --disable-brlapi --disable-guest-agent --disable-vhost-user --disable-docs --disable-werror \\
-    --extra-cflags="-O2 -fPIE -I$SYSROOT/include" \\
-    --extra-ldflags="-pie -L$SYSROOT/lib"
+    --extra-cflags="$QEMU_EXTRA_CFLAGS" \\
+    --extra-ldflags="$QEMU_EXTRA_LDFLAGS"
 
   if [[ -f config-host.h ]]; then
-    grep -E "CONFIG_TCG|CONFIG_VIRTFS|CONFIG_FSDEV_9P|CONFIG_VIRTIO_9P" config-host.h
+    grep -E "CONFIG_TCG|CONFIG_VIRTFS|CONFIG_FSDEV_9P|CONFIG_VIRTIO_9P|HOST_|CONFIG_ATOMIC64" config-host.h
   fi
   if [[ -f aarch64-softmmu-config-target.h ]]; then
     grep -E "TARGET_AARCH64|CONFIG_TCG" aarch64-softmmu-config-target.h
@@ -1691,10 +1821,11 @@ fi
 for out_bin in "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-img.so"; do
   test -x "$out_bin"
   file "$out_bin"
-  "$NDK_READELF" -h "$out_bin" | grep -q "ELF64"
-  "$NDK_READELF" -h "$out_bin" | grep -q "AArch64"
+  "$NDK_READELF" -h "$out_bin" | grep -q "$ELF_CLASS_EXPECTED"
+  "$NDK_READELF" -h "$out_bin" | grep -q "$ELF_MACHINE_EXPECTED"
   "$NDK_READELF" -h "$out_bin" | grep -q "DYN"
-  "$NDK_READELF" -l "$out_bin" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
+  local_interp="$("$NDK_READELF" -l "$out_bin" | grep "Requesting program interpreter")"
+  echo "$local_interp" | grep -qE ": \${ANDROID_LINKER_EXPECTED}\\]"
   NEEDED_DEPS="$("$NDK_READELF" -d "$out_bin" | grep "NEEDED")"
   echo "$NEEDED_DEPS"
   echo "$NEEDED_DEPS" | grep -q "libc\\.so"
@@ -1706,7 +1837,7 @@ for out_bin in "$JNILIBS_DIR/libqemu-system-aarch64.so" "$JNILIBS_DIR/libqemu-im
 done
 `,
 
-    '.github/workflows/build-apks.yml': `name: Build Native QEMU 9.1 ARM64 Android APK
+    '.github/workflows/build-apks.yml': `name: Build Native QEMU 9.1 ARM64 & ARM32 Android APKs
 
 on:
   push:
@@ -1763,9 +1894,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           chmod +x scripts/build-qemu-android.sh
-          bash scripts/build-qemu-android.sh . 2>&1 | tee qemu-build-verification.txt
+          bash scripts/build-qemu-android.sh . arm64-v8a 2>&1 | tee qemu-build-verification-arm64.txt
 
-      - name: Verify compiled QEMU binaries exist before Gradle
+      - name: Verify compiled ARM64 QEMU binaries exist before Gradle
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -1778,57 +1909,62 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android APK & Instrumentation Test APK with embedded QEMU 9.1.0
+      - name: Build ARM64 Android APK & Instrumentation Test APK
         shell: bash
         run: |
           set -Eeuo pipefail
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON 2>&1 | tee gradle-build.log
+          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON -PTARGET_ABI=arm64-v8a 2>&1 | tee gradle-build-arm64.log
 
-      - name: Verify APK contents, PIE/ELF64 architecture, linker64, and checksums
+      - name: Verify ARM64 APK contents, Manifest, ELF64/AArch64 headers, linker64, and checksums
         shell: bash
         run: |
           set -Eeuo pipefail
-          mkdir -p output_apks apk-verify-tmp
+          mkdir -p output_apks apk-verify-arm64
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           TEST_APK_PATH="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
           test -f "$APK_PATH"
           test -f "$TEST_APK_PATH"
-          unzip -l "$APK_PATH" | tee apk-contents.txt
-          grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" apk-contents.txt
-          grep -q "lib/arm64-v8a/libqemu_native_bridge.so" apk-contents.txt
-          grep -q "lib/arm64-v8a/libqemu-img.so" apk-contents.txt
-          grep -q "assets/qemu/edk2-aarch64-code.fd" apk-contents.txt
-          unzip -oq "$APK_PATH" "lib/arm64-v8a/*.so" -d apk-verify-tmp
+          unzip -l "$APK_PATH" | tee apk-contents-arm64.txt
+          grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" apk-contents-arm64.txt
+          grep -q "lib/arm64-v8a/libqemu_native_bridge.so" apk-contents-arm64.txt
+          grep -q "lib/arm64-v8a/libqemu-img.so" apk-contents-arm64.txt
+          grep -q "lib/arm64-v8a/libc++_shared.so" apk-contents-arm64.txt
+          grep -q "assets/qemu/edk2-aarch64-code.fd" apk-contents-arm64.txt
+          if grep -q "lib/armeabi-v7a/" apk-contents-arm64.txt; then
+            echo "ERROR: ARM64 APK unexpectedly contains armeabi-v7a libraries!" >&2
+            exit 1
+          fi
+          unzip -oq "$APK_PATH" "lib/arm64-v8a/*.so" -d apk-verify-arm64
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          for so in apk-verify-tmp/lib/arm64-v8a/*.so; do
+          for so in apk-verify-arm64/lib/arm64-v8a/*.so; do
             file "$so"
             "$READELF" -h "$so" | grep -q "ELF64"
             "$READELF" -h "$so" | grep -q "AArch64"
             "$READELF" -h "$so" | grep -q "DYN"
             "$READELF" -d "$so" | grep "NEEDED"
             sha256sum "$so"
-          done | tee apk-elf-verification.txt
-          for exec_so in apk-verify-tmp/lib/arm64-v8a/libqemu-system-aarch64.so apk-verify-tmp/lib/arm64-v8a/libqemu-img.so; do
-            "$READELF" -l "$exec_so" | grep "Requesting program interpreter" | grep -q "/system/bin/linker64"
-          done | tee -a apk-elf-verification.txt
-          cp "$APK_PATH" output_apks/Virtual-Phone-ARM64.apk
-          cp "$TEST_APK_PATH" output_apks/Virtual-Phone-ARM64-androidTest.apk
-          sha256sum output_apks/Virtual-Phone-ARM64.apk output_apks/Virtual-Phone-ARM64-androidTest.apk | tee apk-metadata.txt
+          done | tee apk-elf-verification-arm64.txt
+          for exec_so in apk-verify-arm64/lib/arm64-v8a/libqemu-system-aarch64.so apk-verify-arm64/lib/arm64-v8a/libqemu-img.so; do
+            "$READELF" -l "$exec_so" | grep "Requesting program interpreter" | grep -qE ": /system/bin/linker64\\]"
+          done | tee -a apk-elf-verification-arm64.txt
+          cp "$APK_PATH" output_apks/DroidForge-Pro-arm64-v8a.apk
+          cp "$TEST_APK_PATH" output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk
+          sha256sum output_apks/DroidForge-Pro-arm64-v8a.apk output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk | tee apk-metadata-arm64.txt
 
-      - name: Upload Diagnostic Logs
+      - name: Upload ARM64 Diagnostic Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-diagnostics-logs
+          name: diagnostics-arm64-v8a
           if-no-files-found: warn
           path: |
-            qemu-build-verification.txt
-            gradle-build.log
-            apk-contents.txt
-            apk-elf-verification.txt
-            apk-metadata.txt
+            qemu-build-verification-arm64.txt
+            gradle-build-arm64.log
+            apk-contents-arm64.txt
+            apk-elf-verification-arm64.txt
+            apk-metadata-arm64.txt
             .qemu-build-arm64/build-glib/meson-logs/meson-log.txt
             .qemu-build-arm64/build-qemu/config.log
 
@@ -1836,27 +1972,160 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Virtual-Smartphone-ARM64-QEMU9.1
+          name: DroidForge-Pro-arm64-v8a
           if-no-files-found: error
           path: |
-            output_apks/Virtual-Phone-ARM64.apk
-            output_apks/Virtual-Phone-ARM64-androidTest.apk
+            output_apks/DroidForge-Pro-arm64-v8a.apk
+            output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk
+
+  build-arm32:
+    name: Cross-Compile QEMU 9.1.0 (armeabi-v7a) & Build APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install native build dependencies
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \\
+            build-essential curl xz-utils bzip2 git pkg-config \\
+            meson ninja-build cmake python3 python3-pip python3-setuptools python3-tomli \\
+            flex bison autoconf automake libtool gettext texinfo binutils file unzip
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK & NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+
+      - name: Resolve deterministic Android SDK & NDK paths
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_DIR="\${ANDROID_HOME:-\${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          test -n "$NDK_DIR"
+          test -d "$NDK_DIR"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Cross-compile official QEMU 9.1.0 for Android armeabi-v7a
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chmod +x scripts/build-qemu-android.sh
+          bash scripts/build-qemu-android.sh . armeabi-v7a 2>&1 | tee qemu-build-verification-arm32.txt
+
+      - name: Verify compiled ARM32 QEMU binaries exist before Gradle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for bin in libqemu-system-aarch64.so libqemu-img.so; do
+            test -f "app/src/main/jniLibs/armeabi-v7a/$bin"
+            test -x "app/src/main/jniLibs/armeabi-v7a/$bin"
+          done
+          test -f "app/src/main/assets/qemu/edk2-aarch64-code.fd"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build ARM32 Android APK & Instrumentation Test APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          gradle wrapper --gradle-version 8.9
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON -PTARGET_ABI=armeabi-v7a 2>&1 | tee gradle-build-arm32.log
+
+      - name: Verify ARM32 APK contents, Manifest, ELF32/ARM headers, /system/bin/linker, and checksums
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p output_apks apk-verify-arm32
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          TEST_APK_PATH="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+          test -f "$APK_PATH"
+          test -f "$TEST_APK_PATH"
+          unzip -l "$APK_PATH" | tee apk-contents-arm32.txt
+          grep -q "lib/armeabi-v7a/libqemu-system-aarch64.so" apk-contents-arm32.txt
+          grep -q "lib/armeabi-v7a/libqemu_native_bridge.so" apk-contents-arm32.txt
+          grep -q "lib/armeabi-v7a/libqemu-img.so" apk-contents-arm32.txt
+          grep -q "lib/armeabi-v7a/libc++_shared.so" apk-contents-arm32.txt
+          grep -q "assets/qemu/edk2-aarch64-code.fd" apk-contents-arm32.txt
+          if grep -q "lib/arm64-v8a/" apk-contents-arm32.txt; then
+            echo "ERROR: ARM32 APK unexpectedly contains arm64-v8a libraries!" >&2
+            exit 1
+          fi
+          unzip -oq "$APK_PATH" "lib/armeabi-v7a/*.so" -d apk-verify-arm32
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for so in apk-verify-arm32/lib/armeabi-v7a/*.so; do
+            file "$so"
+            "$READELF" -h "$so" | grep -q "ELF32"
+            "$READELF" -h "$so" | grep -q "ARM"
+            "$READELF" -h "$so" | grep -q "DYN"
+            "$READELF" -d "$so" | grep "NEEDED"
+            sha256sum "$so"
+          done | tee apk-elf-verification-arm32.txt
+          for exec_so in apk-verify-arm32/lib/armeabi-v7a/libqemu-system-aarch64.so apk-verify-arm32/lib/armeabi-v7a/libqemu-img.so; do
+            "$READELF" -l "$exec_so" | grep "Requesting program interpreter" | grep -qE ": /system/bin/linker\\]"
+          done | tee -a apk-elf-verification-arm32.txt
+          cp "$APK_PATH" output_apks/DroidForge-Pro-armeabi-v7a.apk
+          cp "$TEST_APK_PATH" output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk
+          sha256sum output_apks/DroidForge-Pro-armeabi-v7a.apk output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk | tee apk-metadata-arm32.txt
+
+      - name: Upload ARM32 Diagnostic Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-armeabi-v7a
+          if-no-files-found: warn
+          path: |
+            qemu-build-verification-arm32.txt
+            gradle-build-arm32.log
+            apk-contents-arm32.txt
+            apk-elf-verification-arm32.txt
+            apk-metadata-arm32.txt
+            .qemu-build-armeabi-v7a/build-glib/meson-logs/meson-log.txt
+            .qemu-build-armeabi-v7a/build-qemu/config.log
+
+      - name: Upload Verified ARM32 APK Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroidForge-Pro-armeabi-v7a
+          if-no-files-found: error
+          path: |
+            output_apks/DroidForge-Pro-armeabi-v7a.apk
+            output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk
 `,
 
-    'README.md': `# DroidForge Pro — Native QEMU 9.1 ARM64 Virtual Smartphone
+    'README.md': `# DroidForge Pro — Native QEMU 9.1 ARM64 & ARM32 Virtual Smartphone
 
 Real Android NDK C++ JNI integration launching compiled QEMU 9.1.0 (\`libqemu-system-aarch64.so\`) from \`applicationInfo.nativeLibraryDir\`, with TCG software emulation, UART stdio pipe streaming, and QMP Unix socket control.
 
-## Supported ABI
+## Supported ABIs
 
-- **arm64-v8a (AArch64)**: Fully supported and compiled from official QEMU 9.1.0 sources in GitHub Actions.
-- **armeabi-v7a (ARM32)**: Not built because QEMU 9.1.0 does not support 64-bit \`aarch64-softmmu\` reliably on 32-bit Android hosts.
+- **arm64-v8a (64-bit Android)**: Compiles official QEMU 9.1.0 ELF64 AArch64 PIE binaries (\`/system/bin/linker64\`) with \`tcg,thread=multi\`, packaged into \`DroidForge-Pro-arm64-v8a.apk\`.
+- **armeabi-v7a (32-bit Android 12+ userspace, e.g. Realme RMX3690)**: Independently compiles official QEMU 9.1.0 ELF32 ARM PIE binaries (\`/system/bin/linker\`) with \`tcg,thread=single\` and safe \`<= 768M\` guest RAM ceiling, packaged into \`DroidForge-Pro-armeabi-v7a.apk\`.
 
-## Build Real APK via GitHub Actions
+## Build Real APKs via GitHub Actions
 
 1. Push this project to GitHub.
-2. Open the **Actions** tab and run **Build Native QEMU 9.1 ARM64 Android APK**.
-3. Download **Virtual-Smartphone-ARM64-QEMU9.1** containing \`Virtual-Phone-ARM64.apk\` plus \`qemu-build-verification.txt\` and \`apk-contents.txt\`.
+2. Open the **Actions** tab and run **Build Native QEMU 9.1 ARM64 & ARM32 Android APKs**.
+3. Download **DroidForge-Pro-arm64-v8a** (\`DroidForge-Pro-arm64-v8a.apk\`) and/or **DroidForge-Pro-armeabi-v7a** (\`DroidForge-Pro-armeabi-v7a.apk\`) plus per-ABI diagnostic artifacts.
 `,
   };
 }

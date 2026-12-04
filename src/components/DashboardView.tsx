@@ -33,7 +33,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div className="text-xs text-amber-100 leading-relaxed">
               <strong className="text-amber-300">Preview Container Runtime ({capabilities.hostPlatform}/{capabilities.hostArch}):</strong>{' '}
-              <code className="font-mono">qemu-system-aarch64</code> is not installed in this sandbox, so live VM booting is disabled here rather than simulated. Export the native Android NDK project and run GitHub Actions to compile QEMU 9.1.0 into <code className="font-mono">Virtual-Phone-ARM64.apk</code>.
+              <code className="font-mono">qemu-system-aarch64</code> is not installed in this sandbox, so live VM booting is disabled here rather than simulated. Export the native Android NDK project and run GitHub Actions to compile QEMU 9.1.0 into <code className="font-mono">DroidForge-Pro-arm64-v8a.apk</code> and <code className="font-mono">DroidForge-Pro-armeabi-v7a.apk</code>.
             </div>
           </div>
           <button
@@ -198,7 +198,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <h2 className="text-base font-bold text-white">GitHub Actions APK Builder</h2>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Export the Android NDK + JNI + QEMU 9.1.0 project and build <code className="font-mono">Virtual-Phone-ARM64.apk</code> via CI.
+              Export the Android NDK + JNI + QEMU 9.1.0 project and build <code className="font-mono">DroidForge-Pro-arm64-v8a.apk</code> &amp; <code className="font-mono">DroidForge-Pro-armeabi-v7a.apk</code> via CI.
             </p>
           </div>
           <button

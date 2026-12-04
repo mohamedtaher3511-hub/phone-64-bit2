@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, Download, FileCode, FolderGit2, ShieldCheck } from 'lucide-react';
+import { Check, CheckCircle2, Download, FileCode, FolderGit2, ShieldCheck } from 'lucide-react';
 import { ApkBuildState, VmConfig } from '../types/vm';
 import { downloadApkProjectZip, generateVirtualPhoneAndroidProject } from '../utils/apkGenerator';
 
@@ -31,12 +31,13 @@ export const ApkBuilderView: React.FC<ApkBuilderViewProps> = ({ config, buildSta
             <span>GitHub Actions Native QEMU 9.1 CI/CD Pipeline</span>
           </div>
           <h2 className="text-xl md:text-2xl font-bold text-white tracking-tight">
-            ARM64 Native QEMU Android APK Builder
+            ARM64 & ARM32 Native QEMU Android APK Builder
           </h2>
           <p className="text-xs md:text-sm text-slate-300 max-w-2xl leading-relaxed">
             Real APKs cannot be compiled inside a browser tab. Export this complete Gradle + Android NDK project and push it to GitHub Actions to cross-compile official{' '}
-            <span className="font-mono text-teal-300">QEMU 9.1.0 (aarch64-softmmu)</span> and package{' '}
-            <span className="font-mono text-teal-300">Virtual-Phone-ARM64.apk</span>.
+            <span className="font-mono text-teal-300">QEMU 9.1.0 (aarch64-softmmu)</span> into{' '}
+            <span className="font-mono text-teal-300">DroidForge-Pro-arm64-v8a.apk</span> and{' '}
+            <span className="font-mono text-teal-300">DroidForge-Pro-armeabi-v7a.apk</span>.
           </p>
         </div>
 
@@ -59,19 +60,20 @@ export const ApkBuilderView: React.FC<ApkBuilderViewProps> = ({ config, buildSta
           <div className="space-y-1">
             <div className="text-xs font-bold text-emerald-300">arm64-v8a (64-bit Android) — Supported</div>
             <p className="text-[11px] text-slate-300 leading-relaxed">
-              <span className="font-mono text-teal-300">.github/workflows/build-apks.yml</span> builds zlib, libffi, pcre2, glib, pixman, libslirp, and QEMU 9.1.0 with Android NDK r27c, embedding{' '}
-              <span className="font-mono text-teal-300">libqemu-system-aarch64.so</span> into{' '}
-              <span className="font-mono text-teal-300">Virtual-Phone-ARM64.apk</span>.
+              <span className="font-mono text-teal-300">build-arm64</span> compiles QEMU 9.1.0 ELF64 AArch64 PIE (<span className="font-mono text-teal-300">/system/bin/linker64</span>) with multi-threaded TCG into{' '}
+              <span className="font-mono text-teal-300">DroidForge-Pro-arm64-v8a.apk</span>.
             </p>
           </div>
         </div>
 
-        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5 flex items-start gap-3">
-          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-5 flex items-start gap-3">
+          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <div className="text-xs font-bold text-amber-300">armeabi-v7a (32-bit Android) — Excluded</div>
+            <div className="text-xs font-bold text-emerald-300">armeabi-v7a (32-bit Android 12+) — Supported</div>
             <p className="text-[11px] text-slate-300 leading-relaxed">
-              QEMU 9.1.0 has deprecated 32-bit host support for 64-bit <span className="font-mono">aarch64-softmmu</span> TCG targets and 32-bit Bionic processes cannot safely allocate full 64-bit guest RAM. No mislabeled ARM32 APK is emitted.
+              <span className="font-mono text-teal-300">build-arm32</span> independently compiles QEMU 9.1.0 ELF32 ARM PIE (<span className="font-mono text-teal-300">/system/bin/linker</span>) with{' '}
+              <span className="font-mono text-teal-300">tcg,thread=single</span> &amp; safe &le;768 MB RAM cap into{' '}
+              <span className="font-mono text-teal-300">DroidForge-Pro-armeabi-v7a.apk</span>.
             </p>
           </div>
         </div>
@@ -144,7 +146,7 @@ export const ApkBuilderView: React.FC<ApkBuilderViewProps> = ({ config, buildSta
       <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
         <h3 className="text-sm font-bold text-white flex items-center gap-2">
           <FolderGit2 className="w-4 h-4 text-teal-400" />
-          <span>Push to GitHub Actions to Compile QEMU 9.1.0 & Virtual-Phone-ARM64.apk</span>
+          <span>Push to GitHub Actions to Compile QEMU 9.1.0 &amp; Dual ARM64/ARM32 APKs</span>
         </h3>
         <pre dir="ltr" className="p-4 rounded-xl bg-slate-950 font-mono text-xs text-emerald-300 overflow-x-auto">
           <code>{`git init

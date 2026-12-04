@@ -6,8 +6,8 @@ set -Eeuo pipefail
 # Prerequisites on device: Android arm64-v8a phone/emulator with USB debugging enabled
 
 PKG="com.droidforge.virtualphone"
-APK_PATH="${1:-output_apks/Virtual-Phone-ARM64.apk}"
-TEST_APK_PATH="${2:-output_apks/Virtual-Phone-ARM64-androidTest.apk}"
+APK_PATH="${1:-output_apks/DroidForge-Pro-arm64-v8a.apk}"
+TEST_APK_PATH="${2:-output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk}"
 WORK_DIR="${WORK_DIR:-.device-test-ubuntu-arm64}"
 
 UBUNTU_IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
@@ -23,7 +23,7 @@ done
 
 if [[ ! -f "$APK_PATH" ]]; then
   echo "ERROR: APK not found at $APK_PATH" >&2
-  echo "Download Virtual-Phone-ARM64.apk from the GitHub Actions workflow artifact first." >&2
+  echo "Download DroidForge-Pro-arm64-v8a.apk from the GitHub Actions workflow artifact first." >&2
   exit 1
 fi
 

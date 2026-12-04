@@ -5,6 +5,10 @@ plugins {
 }
 
 val requireQemuBinary = (project.findProperty("REQUIRE_QEMU_BINARY") as? String) ?: "OFF"
+val targetAbi = ((project.findProperty("TARGET_ABI") as? String)?.trim()?.takeIf { it.isNotEmpty() }) ?: "arm64-v8a"
+if (targetAbi != "arm64-v8a" && targetAbi != "armeabi-v7a") {
+    throw GradleException("Unsupported TARGET_ABI='$targetAbi'. Expected 'arm64-v8a' or 'armeabi-v7a'.")
+}
 
 android {
     namespace = "com.droidforge.virtualphone"
@@ -19,7 +23,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters.add("arm64-v8a")
+            abiFilters.clear()
+            abiFilters.add(targetAbi)
         }
 
         externalNativeBuild {

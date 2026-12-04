@@ -3,6 +3,8 @@ package com.droidforge.virtualphone.vm
 import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Build
+import android.os.Process
 import android.util.Log
 import java.io.BufferedReader
 import java.io.File
@@ -32,6 +34,7 @@ interface VmEventListener {
 class GuestVmEngine(private val context: Context) {
     companion object {
         private const val TAG = "GuestVmEngine"
+        private const val MAX_ARM32_HOST_RAM_MB = 768
 
         init {
             System.loadLibrary("qemu_native_bridge")
@@ -52,6 +55,12 @@ class GuestVmEngine(private val context: Context) {
     @Volatile
     var currentPid: Int = -1
         private set
+
+    fun isHost64Bit(): Boolean = Process.is64Bit()
+
+    fun getRuntimeAbi(): String = if (isHost64Bit()) "arm64-v8a" else "armeabi-v7a"
+
+    fun getSupportedAbisSummary(): String = Build.SUPPORTED_ABIS.joinToString(", ")
 
     fun getNativeQemuBinaryPath(): String {
         return File(context.applicationInfo.nativeLibraryDir, "libqemu-system-aarch64.so").absolutePath
@@ -88,8 +97,9 @@ class GuestVmEngine(private val context: Context) {
 
     fun buildQemuArguments(config: VmLaunchConfig): Array<String> {
         val args = mutableListOf<String>()
+        val host64Bit = isHost64Bit()
         val kvmDevice = File("/dev/kvm")
-        val useKvm = config.useKvmIfAvailable && kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
+        val useKvm = host64Bit && config.useKvmIfAvailable && kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
 
         args += listOf("-name", config.name)
         args += listOf("-machine", "virt,gic-version=3")
@@ -97,12 +107,21 @@ class GuestVmEngine(private val context: Context) {
             args += listOf("-accel", "kvm")
             args += listOf("-cpu", "host")
         } else {
-            args += listOf("-accel", "tcg,thread=multi")
+            // QEMU 9.1.0 rejects -accel tcg,thread=multi on 32-bit hosts running 64-bit guests (TCG_OVERSIZED_GUEST)
+            val tcgThreadMode = if (host64Bit) "multi" else "single"
+            args += listOf("-accel", "tcg,thread=$tcgThreadMode")
             args += listOf("-cpu", "cortex-a57")
         }
 
-        args += listOf("-smp", config.cpuCores.coerceIn(1, 8).toString())
-        args += listOf("-m", "${config.ramMb.coerceAtLeast(256)}M")
+        val effectiveCores = config.cpuCores.coerceIn(1, 8)
+        val effectiveRamMb = if (host64Bit) {
+            config.ramMb.coerceAtLeast(256)
+        } else {
+            config.ramMb.coerceIn(256, MAX_ARM32_HOST_RAM_MB)
+        }
+
+        args += listOf("-smp", effectiveCores.toString())
+        args += listOf("-m", "${effectiveRamMb}M")
         args += listOf("-nographic")
         args += listOf("-serial", "stdio")
         args += listOf("-qmp", "unix:${getQmpSocketPath()},server=on,wait=off")
@@ -153,6 +172,14 @@ class GuestVmEngine(private val context: Context) {
 
         val qmpSocket = File(getQmpSocketPath())
         if (qmpSocket.exists()) qmpSocket.delete()
+
+        if (!isHost64Bit()) {
+            val clamped = config.ramMb.coerceIn(256, MAX_ARM32_HOST_RAM_MB)
+            listener.onOutput(
+                "[HOST] 32-bit ${getRuntimeAbi()} userspace (ABIs: ${getSupportedAbisSummary()}): using TCG thread=single, RAM capped at ${clamped}M.",
+                false
+            )
+        }
 
         val args = buildQemuArguments(config)
         Log.i(TAG, "Starting $qemuBin ${args.joinToString(" ")}")

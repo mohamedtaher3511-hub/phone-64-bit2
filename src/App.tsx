@@ -52,14 +52,14 @@ export default function App() {
     steps: [
       'Checkout repository and submodules',
       'Install Android SDK, NDK r27c, Meson, Ninja, and build dependencies',
-      'Cross-compile official QEMU 9.1.0 (aarch64-softmmu) + static sysroot deps for arm64-v8a',
-      'Assemble APK with libqemu-system-aarch64.so & libqemu_native_bridge.so',
-      'Verify ELF headers inside APK and publish Virtual-Phone-ARM64.apk artifact',
+      'Cross-compile official QEMU 9.1.0 + static sysroot deps independently for arm64-v8a & armeabi-v7a',
+      'Assemble split ABI APKs with libqemu-system-aarch64.so, libqemu-img.so & libqemu_native_bridge.so',
+      'Verify ELF64/ELF32, PT_INTERP (/system/bin/linker64 & /system/bin/linker), and publish both APKs',
     ],
     error: null,
     lastBuiltTimestamp: null,
-    arm64ApkSize: 'Built in GitHub Actions',
-    arm32ApkSize: 'Unsupported (QEMU 9.1 32-bit host)',
+    arm64ApkSize: 'Built in GitHub Actions (build-arm64)',
+    arm32ApkSize: 'Built in GitHub Actions (build-arm32)',
   });
 
   useEffect(() => {
