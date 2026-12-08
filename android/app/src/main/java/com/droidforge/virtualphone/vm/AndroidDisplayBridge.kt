@@ -1,0 +1,462 @@
+package com.droidforge.virtualphone.vm
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class DisplayStats(
+    val connected: Boolean = false,
+    val guestWidth: Int = 0,
+    val guestHeight: Int = 0,
+    val framesRendered: Long = 0L,
+    val fps: Int = 0,
+    val lastError: String? = null
+)
+
+interface DisplayStatsListener {
+    fun onStatsUpdated(stats: DisplayStats)
+}
+
+class AndroidDisplayBridge(
+    private val engine: GuestVmEngine,
+    private val vncHost: String = "127.0.0.1",
+    private val vncPort: Int = 5901
+) : SurfaceHolder.Callback {
+
+    companion object {
+        private const val TAG = "AndroidDisplayBridge"
+        const val DEFAULT_GUEST_WIDTH = 720
+        const val DEFAULT_GUEST_HEIGHT = 1280
+
+        // RFB client-to-server message types
+        private const val RFB_SET_PIXEL_FORMAT = 0
+        private const val RFB_SET_ENCODINGS = 2
+        private const val RFB_FRAMEBUFFER_UPDATE_REQUEST = 3
+        private const val RFB_KEY_EVENT = 4
+        private const val RFB_POINTER_EVENT = 5
+
+        // RFB server-to-client message types
+        private const val RFB_FRAMEBUFFER_UPDATE = 0
+        private const val RFB_SET_COLOUR_MAP_ENTRIES = 1
+        private const val RFB_BELL = 2
+        private const val RFB_SERVER_CUT_TEXT = 3
+
+        private const val MOVE_THROTTLE_MS = 28L
+    }
+
+    // Separate executors so the blocking display loop never starves touch/key injection
+    private val displayExecutor = Executors.newSingleThreadExecutor()
+    private val inputExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val isRunning = AtomicBoolean(false)
+    private val isSurfaceAttached = AtomicBoolean(false)
+
+    @Volatile
+    private var vncSocket: Socket? = null
+    @Volatile
+    private var dataOut: DataOutputStream? = null
+
+    @Volatile
+    var guestWidth: Int = DEFAULT_GUEST_WIDTH
+        private set
+    @Volatile
+    var guestHeight: Int = DEFAULT_GUEST_HEIGHT
+        private set
+
+    private var rawFrameBuffer: ByteArray = ByteArray(DEFAULT_GUEST_WIDTH * DEFAULT_GUEST_HEIGHT * 4)
+    private var lastMoveEventMs = 0L
+
+    @Volatile
+    var stats = DisplayStats()
+        private set
+
+    var statsListener: DisplayStatsListener? = null
+
+    fun start() {
+        if (isRunning.getAndSet(true)) return
+        displayExecutor.execute { runDisplayLoop() }
+    }
+
+    fun stop() {
+        isRunning.set(false)
+        closeSocket()
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val attached = engine.attachSurface(holder.surface)
+        isSurfaceAttached.set(attached)
+        if (attached && guestWidth > 0 && guestHeight > 0) {
+            engine.setSurfaceGeometry(guestWidth, guestHeight, 1)
+        }
+        Log.i(TAG, "surfaceCreated: attached=$attached")
+        start()
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        Log.i(TAG, "surfaceChanged: format=$format, width=$width, height=$height")
+        if (isSurfaceAttached.get() && guestWidth > 0 && guestHeight > 0) {
+            engine.setSurfaceGeometry(guestWidth, guestHeight, 1)
+        }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        isSurfaceAttached.set(false)
+        engine.detachSurface()
+        Log.i(TAG, "surfaceDestroyed: surface detached")
+    }
+
+    private fun closeSocket() {
+        try {
+            dataOut = null
+            vncSocket?.close()
+        } catch (_: Exception) {}
+        vncSocket = null
+    }
+
+    private fun updateStats(update: DisplayStats.() -> DisplayStats) {
+        val newStats = stats.update()
+        stats = newStats
+        mainHandler.post { statsListener?.onStatsUpdated(newStats) }
+    }
+
+    private fun sendRgba8888PixelFormat(output: DataOutputStream) {
+        // Explicit 32bpp little-endian RGBA_8888 matching ANativeWindow WINDOW_FORMAT_RGBA_8888
+        synchronized(output) {
+            output.writeByte(RFB_SET_PIXEL_FORMAT)
+            output.writeByte(0) // padding 1
+            output.writeByte(0) // padding 2
+            output.writeByte(0) // padding 3
+            output.writeByte(32) // bits-per-pixel
+            output.writeByte(24) // depth
+            output.writeByte(0)  // big-endian-flag (0 = little-endian)
+            output.writeByte(1)  // true-colour-flag (1 = true colour)
+            output.writeShort(255) // red-max
+            output.writeShort(255) // green-max
+            output.writeShort(255) // blue-max
+            output.writeByte(0)    // red-shift (byte 0 = R)
+            output.writeByte(8)    // green-shift (byte 1 = G)
+            output.writeByte(16)   // blue-shift (byte 2 = B)
+            output.writeByte(0)    // padding 1
+            output.writeByte(0)    // padding 2
+            output.writeByte(0)    // padding 3
+            output.flush()
+        }
+    }
+
+    private fun runDisplayLoop() {
+        while (isRunning.get()) {
+            if (!engine.isRunning()) {
+                updateStats { copy(connected = false, fps = 0, lastError = "VM engine is offline") }
+                try {
+                    Thread.sleep(500)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+
+            var socket: Socket? = null
+            try {
+                updateStats { copy(connected = false, lastError = "Connecting to QEMU display on $vncHost:$vncPort...") }
+                socket = Socket()
+                socket.connect(InetSocketAddress(vncHost, vncPort), 3000)
+                socket.tcpNoDelay = true
+                vncSocket = socket
+
+                val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 65536))
+                val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 4096))
+                dataOut = output
+
+                // 1. RFB ProtocolVersion handshake
+                val versionBuf = ByteArray(12)
+                input.readFully(versionBuf)
+                val versionStr = String(versionBuf, Charsets.US_ASCII)
+                if (!versionStr.startsWith("RFB")) {
+                    throw IllegalStateException("Invalid RFB banner: $versionStr")
+                }
+                output.write(versionBuf)
+                output.flush()
+
+                // 2. RFB Security handshake
+                val numSecTypes = input.readUnsignedByte()
+                if (numSecTypes == 0) {
+                    val reasonLen = input.readInt()
+                    val reasonBytes = ByteArray(reasonLen.coerceIn(0, 4096))
+                    input.readFully(reasonBytes)
+                    throw IllegalStateException("VNC auth failed: ${String(reasonBytes)}")
+                }
+                val secTypes = ByteArray(numSecTypes)
+                input.readFully(secTypes)
+                // Select security type 1 (None)
+                output.writeByte(1)
+                output.flush()
+
+                // SecurityResult for RFB >= 3.8
+                val secResult = input.readInt()
+                if (secResult != 0) {
+                    throw IllegalStateException("Security result failed: code=$secResult")
+                }
+
+                // 3. ClientInit (shared-flag = 1)
+                output.writeByte(1)
+                output.flush()
+
+                // 4. ServerInit
+                val sWidth = input.readUnsignedShort()
+                val sHeight = input.readUnsignedShort()
+                val pixelFormat = ByteArray(16)
+                input.readFully(pixelFormat)
+                val nameLen = input.readInt()
+                val nameBytes = ByteArray(nameLen.coerceIn(0, 4096))
+                input.readFully(nameBytes)
+                val desktopName = String(nameBytes, Charsets.UTF_8)
+
+                guestWidth = if (sWidth in 1..4096) sWidth else DEFAULT_GUEST_WIDTH
+                guestHeight = if (sHeight in 1..4096) sHeight else DEFAULT_GUEST_HEIGHT
+
+                val requiredBufSize = guestWidth * guestHeight * 4
+                if (rawFrameBuffer.size < requiredBufSize) {
+                    rawFrameBuffer = ByteArray(requiredBufSize)
+                }
+
+                if (isSurfaceAttached.get()) {
+                    engine.setSurfaceGeometry(guestWidth, guestHeight, 1)
+                }
+
+                Log.i(TAG, "VNC negotiated: $guestWidth x $guestHeight ('$desktopName')")
+                updateStats {
+                    copy(
+                        connected = true,
+                        guestWidth = this@AndroidDisplayBridge.guestWidth,
+                        guestHeight = this@AndroidDisplayBridge.guestHeight,
+                        lastError = null
+                    )
+                }
+
+                // 5. Force exact RGBA_8888 pixel format & Raw encoding
+                sendRgba8888PixelFormat(output)
+                synchronized(output) {
+                    output.writeByte(RFB_SET_ENCODINGS)
+                    output.writeByte(0) // padding
+                    output.writeShort(1) // 1 encoding
+                    output.writeInt(0) // Raw
+                    output.flush()
+                }
+
+                // Initial full framebuffer request
+                requestFramebufferUpdate(output, incremental = false)
+
+                var framesCount = 0L
+                var lastFpsCalc = System.currentTimeMillis()
+                var fpsCounter = 0
+
+                // Main frame receive loop
+                while (isRunning.get() && engine.isRunning()) {
+                    when (val msgType = input.readUnsignedByte()) {
+                        RFB_FRAMEBUFFER_UPDATE -> {
+                            input.readByte() // padding
+                            val numRects = input.readUnsignedShort()
+                            for (r in 0 until numRects) {
+                                val rx = input.readUnsignedShort()
+                                val ry = input.readUnsignedShort()
+                                val rw = input.readUnsignedShort()
+                                val rh = input.readUnsignedShort()
+                                val encoding = input.readInt()
+
+                                if (encoding == 0) { // Raw encoding
+                                    val rectBytes = rw * rh * 4
+                                    val tempRect = ByteArray(rectBytes)
+                                    input.readFully(tempRect)
+
+                                    val bpp = 4
+                                    val frameStride = guestWidth * bpp
+                                    val rectStride = rw * bpp
+                                    for (row in 0 until rh) {
+                                        val srcOffset = row * rectStride
+                                        val dstOffset = ((ry + row) * frameStride) + (rx * bpp)
+                                        if (dstOffset + rectStride <= rawFrameBuffer.size && srcOffset + rectStride <= tempRect.size) {
+                                            System.arraycopy(tempRect, srcOffset, rawFrameBuffer, dstOffset, rectStride)
+                                        }
+                                    }
+                                } else {
+                                    Log.w(TAG, "Unhandled RFB encoding: $encoding")
+                                }
+                            }
+
+                            // Push frame to NativeWindow if surface is attached
+                            if (isSurfaceAttached.get()) {
+                                engine.renderRgbaFrame(rawFrameBuffer, guestWidth, guestHeight)
+                            }
+
+                            framesCount++
+                            fpsCounter++
+                            val now = System.currentTimeMillis()
+                            if (now - lastFpsCalc >= 1000L) {
+                                val currentFps = (fpsCounter * 1000L / (now - lastFpsCalc)).toInt()
+                                fpsCounter = 0
+                                lastFpsCalc = now
+                                updateStats { copy(framesRendered = framesCount, fps = currentFps) }
+                            }
+
+                            requestFramebufferUpdate(output, incremental = true)
+                        }
+                        RFB_SET_COLOUR_MAP_ENTRIES -> {
+                            input.readByte() // padding
+                            input.readUnsignedShort() // first-colour
+                            val numColours = input.readUnsignedShort()
+                            input.skipBytes(numColours * 6)
+                        }
+                        RFB_BELL -> {
+                            // No extra payload bytes
+                        }
+                        RFB_SERVER_CUT_TEXT -> {
+                            input.skipBytes(3) // padding
+                            val textLen = input.readInt().coerceAtLeast(0)
+                            var remaining = textLen
+                            val discard = ByteArray(minOf(remaining, 4096))
+                            while (remaining > 0) {
+                                val chunk = minOf(remaining, discard.size)
+                                input.readFully(discard, 0, chunk)
+                                remaining -= chunk
+                            }
+                        }
+                        else -> {
+                            Log.d(TAG, "Unhandled server message: $msgType")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (isRunning.get()) {
+                    Log.w(TAG, "Display connection error: ${e.message}")
+                    updateStats { copy(connected = false, lastError = e.message ?: "Display stream disconnected") }
+                }
+            } finally {
+                closeSocket()
+            }
+
+            if (isRunning.get()) {
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun requestFramebufferUpdate(out: DataOutputStream, incremental: Boolean) {
+        synchronized(out) {
+            out.writeByte(RFB_FRAMEBUFFER_UPDATE_REQUEST)
+            out.writeByte(if (incremental) 1 else 0)
+            out.writeShort(0)
+            out.writeShort(0)
+            out.writeShort(guestWidth)
+            out.writeShort(guestHeight)
+            out.flush()
+        }
+    }
+
+    /**
+     * Translates Android touch event on SurfaceView into background-dispatched:
+     * 1. RFB PointerEvent over display socket
+     * 2. Valid QMP input-send-event JSON for VirtIO Tablet kernel delivery
+     */
+    fun handleTouchEvent(event: MotionEvent, surfaceWidth: Int, surfaceHeight: Int): Boolean {
+        if (surfaceWidth <= 0 || surfaceHeight <= 0) return false
+
+        val action = event.actionMasked
+        val now = System.currentTimeMillis()
+        if (action == MotionEvent.ACTION_MOVE && (now - lastMoveEventMs) < MOVE_THROTTLE_MS) {
+            return true
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            lastMoveEventMs = now
+        }
+
+        val normX = (event.x / surfaceWidth.toFloat()).coerceIn(0f, 1f)
+        val normY = (event.y / surfaceHeight.toFloat()).coerceIn(0f, 1f)
+        val isDown = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)
+
+        inputExecutor.execute {
+            // 1. Send via RFB socket if connected (runs safely off UI thread)
+            val out = dataOut
+            if (out != null && stats.connected) {
+                try {
+                    val gX = (normX * guestWidth).toInt().coerceIn(0, (guestWidth - 1).coerceAtLeast(0))
+                    val gY = (normY * guestHeight).toInt().coerceIn(0, (guestHeight - 1).coerceAtLeast(0))
+                    synchronized(out) {
+                        out.writeByte(RFB_POINTER_EVENT)
+                        out.writeByte(if (isDown) 1 else 0)
+                        out.writeShort(gX)
+                        out.writeShort(gY)
+                        out.flush()
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // 2. Also send valid QMP input-send-event JSON for VirtIO Tablet
+            if (engine.isRunning()) {
+                val absX = (normX * 32767f).toInt().coerceIn(0, 32767)
+                val absY = (normY * 32767f).toInt().coerceIn(0, 32767)
+                val argsJson =
+                    """{"events":[{"type":"abs","data":{"axis":"x","value":$absX}},{"type":"abs","data":{"axis":"y","value":$absY}},{"type":"btn","data":{"down":$isDown,"button":"left"}}]}"""
+                engine.sendQmpCommand("input-send-event", argsJson)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Injects key press into VirtIO Keyboard via valid QMP JSON and RFB KeyEvent
+     */
+    fun sendKeyEvent(qcode: String, keySym: Int = 0) {
+        inputExecutor.execute {
+            val out = dataOut
+            if (out != null && keySym != 0) {
+                try {
+                    synchronized(out) {
+                        out.writeByte(RFB_KEY_EVENT)
+                        out.writeByte(1) // down
+                        out.writeShort(0) // padding
+                        out.writeInt(keySym)
+                        out.flush()
+                    }
+                    Thread.sleep(40)
+                    synchronized(out) {
+                        out.writeByte(RFB_KEY_EVENT)
+                        out.writeByte(0) // up
+                        out.writeShort(0) // padding
+                        out.writeInt(keySym)
+                        out.flush()
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (engine.isRunning()) {
+                val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
+                val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
+                engine.sendQmpCommand("input-send-event", qmpDownArgs)
+                Thread.sleep(40)
+                engine.sendQmpCommand("input-send-event", qmpUpArgs)
+            }
+        }
+    }
+
+    // Android Navigation Shortcuts
+    fun pressBack() = sendKeyEvent("ac_back", 0xff1b)
+    fun pressHome() = sendKeyEvent("ac_home", 0xff50)
+    fun pressMenu() = sendKeyEvent("menu", 0xff67)
+    fun pressPower() = sendKeyEvent("power", 0)
+    fun pressVolumeUp() = sendKeyEvent("volumeup", 0)
+    fun pressVolumeDown() = sendKeyEvent("volumedown", 0)
+}

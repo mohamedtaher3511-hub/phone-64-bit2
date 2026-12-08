@@ -1,5 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -23,6 +25,11 @@ int g_stdout_fd = -1;
 int g_stderr_fd = -1;
 int g_last_exit_code = -1;
 bool g_has_exited = false;
+
+std::mutex g_display_mutex;
+ANativeWindow* g_native_window = nullptr;
+int g_display_width = 0;
+int g_display_height = 0;
 
 void close_fd_safe(int& fd) {
     if (fd >= 0) {
@@ -415,3 +422,100 @@ Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeStopQemu(
     ALOGI("Stopped QEMU pid=%d, final exitCode=%d", pid, finalExitCode);
     return static_cast<jint>(finalExitCode);
 }
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeAttachSurface(
+        JNIEnv* env,
+        jobject /* this */,
+        jobject surface) {
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    if (g_native_window != nullptr) {
+        ANativeWindow_release(g_native_window);
+        g_native_window = nullptr;
+    }
+    if (!surface) return JNI_FALSE;
+    g_native_window = ANativeWindow_fromSurface(env, surface);
+    if (!g_native_window) {
+        ALOGE("nativeAttachSurface: ANativeWindow_fromSurface failed");
+        return JNI_FALSE;
+    }
+    ALOGI("nativeAttachSurface: successfully attached ANativeWindow=%p", g_native_window);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeDetachSurface(
+        JNIEnv* /* env */,
+        jobject /* this */) {
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    if (g_native_window != nullptr) {
+        ANativeWindow_release(g_native_window);
+        g_native_window = nullptr;
+        ALOGI("nativeDetachSurface: detached and released ANativeWindow");
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeSetSurfaceGeometry(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jint width,
+        jint height,
+        jint format) {
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    if (!g_native_window) return JNI_FALSE;
+    g_display_width = width;
+    g_display_height = height;
+    int32_t androidFormat = (format == 1) ? WINDOW_FORMAT_RGBA_8888 : WINDOW_FORMAT_RGBX_8888;
+    int res = ANativeWindow_setBuffersGeometry(g_native_window, width, height, androidFormat);
+    ALOGI("nativeSetSurfaceGeometry: %dx%d format=%d res=%d", g_display_width, g_display_height, androidFormat, res);
+    return (res == 0) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_droidforge_virtualphone_vm_GuestVmEngine_nativeRenderRgbaFrame(
+        JNIEnv* env,
+        jobject /* this */,
+        jbyteArray frameData,
+        jint width,
+        jint height) {
+    if (!frameData || width <= 0 || height <= 0 || width > 8192 || height > 8192) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    if (!g_native_window) return JNI_FALSE;
+
+    ANativeWindow_Buffer buffer;
+    if (ANativeWindow_lock(g_native_window, &buffer, nullptr) != 0) {
+        return JNI_FALSE;
+    }
+
+    jsize dataLen = env->GetArrayLength(frameData);
+    int64_t requiredBytes = static_cast<int64_t>(width) * static_cast<int64_t>(height) * 4LL;
+    if (static_cast<int64_t>(dataLen) < requiredBytes) {
+        ANativeWindow_unlockAndPost(g_native_window);
+        return JNI_FALSE;
+    }
+
+    jbyte* pixels = env->GetByteArrayElements(frameData, nullptr);
+    if (!pixels) {
+        ANativeWindow_unlockAndPost(g_native_window);
+        return JNI_FALSE;
+    }
+
+    auto* srcRow = reinterpret_cast<const uint8_t*>(pixels);
+    auto* dstRow = reinterpret_cast<uint8_t*>(buffer.bits);
+    int copyWidth = (width < buffer.width) ? width : buffer.width;
+    int copyHeight = (height < buffer.height) ? height : buffer.height;
+    size_t srcStrideBytes = static_cast<size_t>(width) * 4;
+    size_t dstStrideBytes = static_cast<size_t>(buffer.stride) * 4;
+    size_t rowBytes = static_cast<size_t>(copyWidth) * 4;
+
+    for (int y = 0; y < copyHeight; ++y) {
+        memcpy(dstRow + y * dstStrideBytes, srcRow + y * srcStrideBytes, rowBytes);
+    }
+
+    env->ReleaseByteArrayElements(frameData, pixels, JNI_ABORT);
+    ANativeWindow_unlockAndPost(g_native_window);
+    return JNI_TRUE;
+}
+

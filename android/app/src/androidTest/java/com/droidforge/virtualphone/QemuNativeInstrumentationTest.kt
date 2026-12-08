@@ -2,10 +2,15 @@ package com.droidforge.virtualphone
 
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.droidforge.virtualphone.vm.AndroidBootStage
+import com.droidforge.virtualphone.vm.AndroidDisplayBridge
+import com.droidforge.virtualphone.vm.AndroidGuestLaunchConfig
+import com.droidforge.virtualphone.vm.AndroidGuestManager
 import com.droidforge.virtualphone.vm.CloudInitSeedGenerator
 import com.droidforge.virtualphone.vm.DiskImageManager
 import com.droidforge.virtualphone.vm.DiskImportListener
 import com.droidforge.virtualphone.vm.DiskStatus
+import com.droidforge.virtualphone.vm.GuestOsType
 import com.droidforge.virtualphone.vm.GuestVmEngine
 import com.droidforge.virtualphone.vm.QemuBinaryStatus
 import com.droidforge.virtualphone.vm.UbuntuDownloadManager
@@ -385,4 +390,157 @@ class QemuNativeInstrumentationTest {
             engine.stopVirtualMachine(force = true, listener = listener)
         }
     }
+
+    @Test
+    fun verifyAndroidGuestReadinessAndArgumentGeneration() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val engine = GuestVmEngine(context)
+        val androidManager = AndroidGuestManager(context)
+
+        val paths = androidManager.getPaths()
+        assertNotNull("Android guest baseDir should be defined", paths.baseDir)
+        assertEquals("Image", paths.kernelFile.name)
+        assertEquals("ramdisk.img", paths.initrdFile.name)
+        assertEquals("system.img", paths.systemDiskFile.name)
+        assertEquals("userdata.qcow2", paths.userdataDiskFile.name)
+
+        // 1. Initial readiness report without files
+        val initialReport = androidManager.evaluateReadiness()
+        assertFalse("Guest should not be bootable when kernel/system are missing", initialReport.isBootable)
+        assertFalse(initialReport.kernel.exists)
+        assertFalse(initialReport.systemDisk.exists)
+        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("not initialized"))
+
+        // 2. Userdata disk creation & formatting via qemu-img
+        val (created, msg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
+        assertTrue("Userdata disk creation failed: $msg", created)
+        assertTrue(paths.userdataDiskFile.exists() && paths.userdataDiskFile.length() > 0L)
+
+        val validation = DiskImageManager(context).validateQcow2File(paths.userdataDiskFile)
+        assertTrue("Userdata disk must be valid QCOW2: ${validation.errorMessage}", validation.valid)
+
+        // Repeat initUserdataDisk should detect existing valid disk
+        val (reinitSuccess, reinitMsg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
+        assertTrue("Re-initializing valid userdata disk should succeed: $reinitMsg", reinitSuccess)
+        assertTrue(reinitMsg.contains("Existing userdata QCOW2 disk is valid"))
+
+        // 3. Verify QEMU arguments for Android Guest profile
+        val fakeKernel = File(context.cacheDir, "fake-kernel-Image")
+        val fakeSystem = File(context.cacheDir, "fake-system.img")
+        val fakeInitrd = File(context.cacheDir, "fake-ramdisk.img")
+        try {
+            fakeKernel.writeText("KERNEL_HEADER")
+            fakeSystem.writeText("SYSTEM_IMAGE")
+            fakeInitrd.writeText("INITRD_IMAGE")
+
+            val androidConfig = AndroidGuestLaunchConfig(
+                kernelPath = fakeKernel.absolutePath,
+                initrdPath = fakeInitrd.absolutePath,
+                systemDiskPath = fakeSystem.absolutePath,
+                systemDiskFormat = "raw",
+                vendorDiskPath = null,
+                userdataDiskPath = paths.userdataDiskFile.absolutePath,
+                kernelAppend = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
+                enableVirtioGpu = true,
+                enableVirtioInput = true
+            )
+
+            val vmConfig = VmLaunchConfig(
+                name = "Android-Test-VM",
+                osType = GuestOsType.ANDROID,
+                cpuCores = 4,
+                ramMb = 2048,
+                androidConfig = androidConfig
+            )
+
+            val args = engine.buildQemuArguments(vmConfig).toList()
+            assertTrue("Args must contain -kernel with fakeKernel path", args.contains("-kernel") && args.contains(fakeKernel.absolutePath))
+            assertTrue("Args must contain -initrd with fakeInitrd path", args.contains("-initrd") && args.contains(fakeInitrd.absolutePath))
+            assertTrue("Args must contain -append with recommended append", args.contains("-append") && args.contains(AndroidGuestManager.RECOMMENDED_KERNEL_APPEND))
+            assertTrue("Args must configure VirtIO system drive sys0", args.any { it.contains("id=sys0") } && args.any { it.contains("drive=sys0,bootindex=1") })
+            assertTrue("Args must configure VirtIO userdata drive data0", args.any { it.contains("id=data0") } && args.any { it.contains("drive=data0") })
+            assertTrue("Args must attach virtio-gpu-pci", args.contains("virtio-gpu-pci"))
+            assertTrue("Args must attach virtio-tablet-pci", args.contains("virtio-tablet-pci"))
+            assertTrue("Args must attach virtio-keyboard-pci", args.contains("virtio-keyboard-pci"))
+            assertTrue("Args must specify -display none for Android", args.contains("-display") && args.contains("none"))
+            assertTrue("Args must specify -vnc 127.0.0.1:1 for Android display server", args.contains("-vnc") && args.contains("127.0.0.1:1"))
+
+            // 4. Missing kernel rejection when launching Android VM
+            val badConfig = vmConfig.copy(
+                androidConfig = androidConfig.copy(kernelPath = File(context.cacheDir, "nonexistent-Image").absolutePath)
+            )
+            val logs = mutableListOf<String>()
+            val pid = engine.startVirtualMachine(badConfig, object : VmEventListener {
+                override fun onOutput(line: String, isError: Boolean) {
+                    logs.add(line)
+                }
+                override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
+            })
+            assertEquals("Start should fail with code -21 when kernel is missing", -21, pid)
+            assertTrue("Error log must mention kernel not found", logs.any { it.contains("Android kernel (Image) not found") })
+        } finally {
+            fakeKernel.delete()
+            fakeSystem.delete()
+            fakeInitrd.delete()
+            paths.userdataDiskFile.delete()
+        }
+    }
+
+    @Test
+    fun verifyAndroidDisplayBridgeAndBootStageDetection() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val engine = GuestVmEngine(context)
+
+        // 1. Test Boot Stage parsing transitions
+        val recordedStages = mutableListOf<AndroidBootStage>()
+        val listener = object : VmEventListener {
+            override fun onOutput(line: String, isError: Boolean) {}
+            override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
+            override fun onBootStageChanged(stage: AndroidBootStage, detail: String) {
+                recordedStages.add(stage)
+            }
+        }
+
+        engine.parseLineForBootStage("[    0.000000] Linux version 6.1.0-android14 (gcc)", listener)
+        assertEquals(AndroidBootStage.KERNEL_BOOTING, engine.currentBootStage)
+
+        engine.parseLineForBootStage("init: init first stage started", listener)
+        assertEquals(AndroidBootStage.INIT_SECOND_STAGE, engine.currentBootStage)
+
+        engine.parseLineForBootStage("SurfaceFlinger is starting...", listener)
+        assertEquals(AndroidBootStage.GRAPHICS_ACTIVE, engine.currentBootStage)
+
+        engine.parseLineForBootStage("[sys.boot_completed]: [1]", listener)
+        assertEquals(AndroidBootStage.SYSTEM_READY, engine.currentBootStage)
+
+        engine.parseLineForBootStage("Kernel panic - not syncing: Fatal exception", listener)
+        assertEquals(AndroidBootStage.BOOT_FAILED, engine.currentBootStage)
+
+        // 2. Test QMP JSON payload formatting for input-send-event & query-status
+        assertEquals("{\"execute\":\"query-status\"}", engine.buildQmpCommandJson("query-status"))
+        assertEquals(
+            "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}]}}",
+            engine.buildQmpCommandJson(
+                "input-send-event",
+                "{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}]}"
+            )
+        )
+
+        // 3. Test AndroidDisplayBridge instantiation and navigation methods
+        val bridge = AndroidDisplayBridge(engine)
+        assertEquals(AndroidDisplayBridge.DEFAULT_GUEST_WIDTH, bridge.guestWidth)
+        assertEquals(AndroidDisplayBridge.DEFAULT_GUEST_HEIGHT, bridge.guestHeight)
+        assertFalse("Bridge socket should initially be disconnected", bridge.stats.connected)
+
+        // Navigation shortcuts should queue without crash
+        bridge.pressBack()
+        bridge.pressHome()
+        bridge.pressMenu()
+        bridge.pressPower()
+        bridge.pressVolumeUp()
+        bridge.pressVolumeDown()
+        bridge.stop()
+    }
 }
+
+

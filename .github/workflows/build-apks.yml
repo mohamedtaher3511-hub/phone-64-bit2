@@ -70,38 +70,59 @@ jobs:
           set -Eeuo pipefail
           JNI_DIR="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
           for bin in libqemu-system-aarch64.so libqemu-img.so; do
-            test -f "$JNI_DIR/$bin"
-            test -x "$JNI_DIR/$bin"
+            if [ ! -s "$JNI_DIR/$bin" ] || [ ! -x "$JNI_DIR/$bin" ]; then
+              echo "ERROR: Required ARM64 JNI binary missing or not executable: $JNI_DIR/$bin" >&2
+              exit 1
+            fi
           done
-          test -f "$GITHUB_WORKSPACE/android/app/src/main/assets/qemu/edk2-aarch64-code.fd"
+          BIOS_FILE="$GITHUB_WORKSPACE/android/app/src/main/assets/qemu/edk2-aarch64-code.fd"
+          if [ ! -s "$BIOS_FILE" ]; then
+            echo "ERROR: Required UEFI firmware missing or empty: $BIOS_FILE" >&2
+            exit 1
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Build ARM64 Android APK & Instrumentation Test APK
+      - name: Run Unit Tests, Lint, and Build ARM64 APK & Test APK
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "$GITHUB_WORKSPACE/android"
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON -PTARGET_ABI=arm64-v8a 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build-arm64.log"
+          ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest \
+            -PREQUIRE_QEMU_BINARY=ON -PTARGET_ABI=arm64-v8a 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build-arm64.log"
 
-      - name: Verify ARM64 APK contents, Manifest, ELF64/AArch64 headers, linker64, and checksums
+      - name: Verify ARM64 APK exists, JNI libs present, Manifest, ELF64/AArch64 headers, and checksums
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p "$GITHUB_WORKSPACE/output_apks" "$GITHUB_WORKSPACE/apk-verify-arm64"
           APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
           TEST_APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
-          test -f "$APK_PATH"
-          test -f "$TEST_APK_PATH"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: ARM64 APK was not created at $APK_PATH" >&2
+            exit 1
+          fi
+          if [ ! -s "$TEST_APK_PATH" ]; then
+            echo "ERROR: ARM64 instrumentation test APK was not created at $TEST_APK_PATH" >&2
+            exit 1
+          fi
 
           unzip -l "$APK_PATH" | tee "$GITHUB_WORKSPACE/apk-contents-arm64.txt"
-          grep -q "lib/arm64-v8a/libqemu_native_bridge.so" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"
-          grep -q "lib/arm64-v8a/libqemu-system-aarch64.so" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"
-          grep -q "lib/arm64-v8a/libqemu-img.so" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"
-          grep -q "lib/arm64-v8a/libc++_shared.so" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"
+          for req_lib in \
+            "lib/arm64-v8a/libqemu_native_bridge.so" \
+            "lib/arm64-v8a/libqemu-system-aarch64.so" \
+            "lib/arm64-v8a/libqemu-img.so" \
+            "lib/arm64-v8a/libc++_shared.so"; do
+            if ! grep -q "$req_lib" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"; then
+              echo "ERROR: Required JNI library missing from ARM64 APK: $req_lib" >&2
+              exit 1
+            fi
+          done
           grep -q "assets/qemu/edk2-aarch64-code.fd" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"
           if grep -q "lib/armeabi-v7a/" "$GITHUB_WORKSPACE/apk-contents-arm64.txt"; then
             echo "ERROR: ARM64 APK unexpectedly contains armeabi-v7a libraries!" >&2
@@ -118,6 +139,7 @@ jobs:
           {
             echo "=== Extracted ARM64 APK Native Library Verification ==="
             for so in "$GITHUB_WORKSPACE/apk-verify-arm64/lib/arm64-v8a/"*.so; do
+              test -s "$so"
               file "$so"
               "$READELF" -h "$so" | grep -E "Class:|Machine:|Type:"
               "$READELF" -h "$so" | grep -q "ELF64"
@@ -126,6 +148,9 @@ jobs:
               "$READELF" -d "$so" | grep "NEEDED"
               sha256sum "$so"
             done
+            echo "--- JNI Bridge NEEDED check (libandroid.so & liblog.so) ---"
+            "$READELF" -d "$GITHUB_WORKSPACE/apk-verify-arm64/lib/arm64-v8a/libqemu_native_bridge.so" | grep "libandroid.so"
+            "$READELF" -d "$GITHUB_WORKSPACE/apk-verify-arm64/lib/arm64-v8a/libqemu_native_bridge.so" | grep "liblog.so"
             for exec_so in \
               "$GITHUB_WORKSPACE/apk-verify-arm64/lib/arm64-v8a/libqemu-system-aarch64.so" \
               "$GITHUB_WORKSPACE/apk-verify-arm64/lib/arm64-v8a/libqemu-img.so"; do
@@ -138,10 +163,12 @@ jobs:
           OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
           cp "$TEST_APK_PATH" "$OUT_TEST_APK"
+          test -s "$OUT_APK"
+          test -s "$OUT_TEST_APK"
           ls -lh "$OUT_APK" "$OUT_TEST_APK" | tee "$GITHUB_WORKSPACE/apk-metadata-arm64.txt"
           sha256sum "$OUT_APK" "$OUT_TEST_APK" | tee -a "$GITHUB_WORKSPACE/apk-metadata-arm64.txt"
 
-      - name: Collect ARM64 Meson, QEMU & APK diagnostic logs
+      - name: Collect ARM64 Meson, QEMU, Lint & APK diagnostic logs
         if: always()
         shell: bash
         run: |
@@ -153,7 +180,8 @@ jobs:
             "$GITHUB_WORKSPACE/apk-contents-arm64.txt" \
             "$GITHUB_WORKSPACE/apk-manifest-arm64.txt" \
             "$GITHUB_WORKSPACE/apk-elf-verification-arm64.txt" \
-            "$GITHUB_WORKSPACE/apk-metadata-arm64.txt"; do
+            "$GITHUB_WORKSPACE/apk-metadata-arm64.txt" \
+            "$GITHUB_WORKSPACE/android/app/build/reports/lint-results-debug.txt"; do
             if [ -f "$diag" ]; then
               cp "$diag" "$GITHUB_WORKSPACE/diagnostics-arm64/"
             fi
@@ -250,38 +278,59 @@ jobs:
           set -Eeuo pipefail
           JNI_DIR="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/armeabi-v7a"
           for bin in libqemu-system-aarch64.so libqemu-img.so; do
-            test -f "$JNI_DIR/$bin"
-            test -x "$JNI_DIR/$bin"
+            if [ ! -s "$JNI_DIR/$bin" ] || [ ! -x "$JNI_DIR/$bin" ]; then
+              echo "ERROR: Required ARM32 JNI binary missing or not executable: $JNI_DIR/$bin" >&2
+              exit 1
+            fi
           done
-          test -f "$GITHUB_WORKSPACE/android/app/src/main/assets/qemu/edk2-aarch64-code.fd"
+          BIOS_FILE="$GITHUB_WORKSPACE/android/app/src/main/assets/qemu/edk2-aarch64-code.fd"
+          if [ ! -s "$BIOS_FILE" ]; then
+            echo "ERROR: Required UEFI firmware missing or empty: $BIOS_FILE" >&2
+            exit 1
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Build ARM32 Android APK & Instrumentation Test APK
+      - name: Run Unit Tests, Lint, and Build ARM32 APK & Test APK
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "$GITHUB_WORKSPACE/android"
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest -PREQUIRE_QEMU_BINARY=ON -PTARGET_ABI=armeabi-v7a 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build-arm32.log"
+          ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest \
+            -PREQUIRE_QEMU_BINARY=ON -PTARGET_ABI=armeabi-v7a 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build-arm32.log"
 
-      - name: Verify ARM32 APK contents, Manifest, ELF32/ARM headers, /system/bin/linker, and checksums
+      - name: Verify ARM32 APK exists, JNI libs present, Manifest, ELF32/ARM headers, /system/bin/linker, and checksums
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p "$GITHUB_WORKSPACE/output_apks" "$GITHUB_WORKSPACE/apk-verify-arm32"
           APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
           TEST_APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
-          test -f "$APK_PATH"
-          test -f "$TEST_APK_PATH"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: ARM32 APK was not created at $APK_PATH" >&2
+            exit 1
+          fi
+          if [ ! -s "$TEST_APK_PATH" ]; then
+            echo "ERROR: ARM32 instrumentation test APK was not created at $TEST_APK_PATH" >&2
+            exit 1
+          fi
 
           unzip -l "$APK_PATH" | tee "$GITHUB_WORKSPACE/apk-contents-arm32.txt"
-          grep -q "lib/armeabi-v7a/libqemu_native_bridge.so" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"
-          grep -q "lib/armeabi-v7a/libqemu-system-aarch64.so" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"
-          grep -q "lib/armeabi-v7a/libqemu-img.so" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"
-          grep -q "lib/armeabi-v7a/libc++_shared.so" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"
+          for req_lib in \
+            "lib/armeabi-v7a/libqemu_native_bridge.so" \
+            "lib/armeabi-v7a/libqemu-system-aarch64.so" \
+            "lib/armeabi-v7a/libqemu-img.so" \
+            "lib/armeabi-v7a/libc++_shared.so"; do
+            if ! grep -q "$req_lib" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"; then
+              echo "ERROR: Required JNI library missing from ARM32 APK: $req_lib" >&2
+              exit 1
+            fi
+          done
           grep -q "assets/qemu/edk2-aarch64-code.fd" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"
           if grep -q "lib/arm64-v8a/" "$GITHUB_WORKSPACE/apk-contents-arm32.txt"; then
             echo "ERROR: ARM32 APK unexpectedly contains arm64-v8a libraries!" >&2
@@ -298,6 +347,7 @@ jobs:
           {
             echo "=== Extracted ARM32 APK Native Library Verification ==="
             for so in "$GITHUB_WORKSPACE/apk-verify-arm32/lib/armeabi-v7a/"*.so; do
+              test -s "$so"
               file "$so"
               "$READELF" -h "$so" | grep -E "Class:|Machine:|Type:"
               "$READELF" -h "$so" | grep -q "ELF32"
@@ -306,6 +356,9 @@ jobs:
               "$READELF" -d "$so" | grep "NEEDED"
               sha256sum "$so"
             done
+            echo "--- JNI Bridge NEEDED check (libandroid.so & liblog.so) ---"
+            "$READELF" -d "$GITHUB_WORKSPACE/apk-verify-arm32/lib/armeabi-v7a/libqemu_native_bridge.so" | grep "libandroid.so"
+            "$READELF" -d "$GITHUB_WORKSPACE/apk-verify-arm32/lib/armeabi-v7a/libqemu_native_bridge.so" | grep "liblog.so"
             for exec_so in \
               "$GITHUB_WORKSPACE/apk-verify-arm32/lib/armeabi-v7a/libqemu-system-aarch64.so" \
               "$GITHUB_WORKSPACE/apk-verify-arm32/lib/armeabi-v7a/libqemu-img.so"; do
@@ -324,10 +377,12 @@ jobs:
           OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
           cp "$TEST_APK_PATH" "$OUT_TEST_APK"
+          test -s "$OUT_APK"
+          test -s "$OUT_TEST_APK"
           ls -lh "$OUT_APK" "$OUT_TEST_APK" | tee "$GITHUB_WORKSPACE/apk-metadata-arm32.txt"
           sha256sum "$OUT_APK" "$OUT_TEST_APK" | tee -a "$GITHUB_WORKSPACE/apk-metadata-arm32.txt"
 
-      - name: Collect ARM32 Meson, QEMU & APK diagnostic logs
+      - name: Collect ARM32 Meson, QEMU, Lint & APK diagnostic logs
         if: always()
         shell: bash
         run: |
@@ -339,7 +394,8 @@ jobs:
             "$GITHUB_WORKSPACE/apk-contents-arm32.txt" \
             "$GITHUB_WORKSPACE/apk-manifest-arm32.txt" \
             "$GITHUB_WORKSPACE/apk-elf-verification-arm32.txt" \
-            "$GITHUB_WORKSPACE/apk-metadata-arm32.txt"; do
+            "$GITHUB_WORKSPACE/apk-metadata-arm32.txt" \
+            "$GITHUB_WORKSPACE/android/app/build/reports/lint-results-debug.txt"; do
             if [ -f "$diag" ]; then
               cp "$diag" "$GITHUB_WORKSPACE/diagnostics-arm32/"
             fi
