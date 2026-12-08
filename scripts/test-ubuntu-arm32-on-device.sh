@@ -7,8 +7,8 @@ set -Eeuo pipefail
 # Prerequisites on device: USB debugging enabled
 
 PKG="com.droidforge.virtualphone"
-APK_PATH="${1:-output_apks/DroidForge-Pro-armeabi-v7a.apk}"
-TEST_APK_PATH="${2:-output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk}"
+APK_PATH="${1:-output_apks/Virtual-Phone-ARM32.apk}"
+TEST_APK_PATH="${2:-output_apks/Virtual-Phone-ARM32-androidTest.apk}"
 WORK_DIR="${WORK_DIR:-.device-test-ubuntu-arm32}"
 
 UBUNTU_IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
@@ -24,7 +24,7 @@ done
 
 if [[ ! -f "$APK_PATH" ]]; then
   echo "ERROR: ARM32 APK not found at $APK_PATH" >&2
-  echo "Download DroidForge-Pro-armeabi-v7a.apk from the GitHub Actions build-arm32 artifact first." >&2
+  echo "Download Virtual-Phone-ARM32.apk from the GitHub Actions build-arm32 artifact first." >&2
   exit 1
 fi
 

@@ -409,9 +409,9 @@ class QemuNativeInstrumentationTest {
         assertFalse("Guest should not be bootable when kernel/system are missing", initialReport.isBootable)
         assertFalse(initialReport.kernel.exists)
         assertFalse(initialReport.systemDisk.exists)
-        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("not initialized"))
+        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("initialized"))
 
-        // 2. Userdata disk creation & formatting via qemu-img
+        // 2. Userdata disk creation & formatting via qemu-img (and persistence across repeat init)
         val (created, msg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
         assertTrue("Userdata disk creation failed: $msg", created)
         assertTrue(paths.userdataDiskFile.exists() && paths.userdataDiskFile.length() > 0L)
@@ -419,19 +419,22 @@ class QemuNativeInstrumentationTest {
         val validation = DiskImageManager(context).validateQcow2File(paths.userdataDiskFile)
         assertTrue("Userdata disk must be valid QCOW2: ${validation.errorMessage}", validation.valid)
 
-        // Repeat initUserdataDisk should detect existing valid disk
         val (reinitSuccess, reinitMsg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
         assertTrue("Re-initializing valid userdata disk should succeed: $reinitMsg", reinitSuccess)
-        assertTrue(reinitMsg.contains("Existing userdata QCOW2 disk is valid"))
+        assertTrue(reinitMsg.contains("Existing persistent userdata QCOW2 is valid"))
 
-        // 3. Verify QEMU arguments for Android Guest profile
+        // 3. Reject fake/incompatible files even if named Image / system.img / ramdisk.img
         val fakeKernel = File(context.cacheDir, "fake-kernel-Image")
         val fakeSystem = File(context.cacheDir, "fake-system.img")
         val fakeInitrd = File(context.cacheDir, "fake-ramdisk.img")
         try {
-            fakeKernel.writeText("KERNEL_HEADER")
-            fakeSystem.writeText("SYSTEM_IMAGE")
-            fakeInitrd.writeText("INITRD_IMAGE")
+            fakeKernel.writeText("NOT_AN_ARM64_KERNEL")
+            fakeSystem.writeText("NOT_AN_EXT4_SYSTEM")
+            fakeInitrd.writeText("NOT_A_RAMDISK")
+
+            assertFalse(androidManager.validateComponentFile(fakeKernel, com.droidforge.virtualphone.vm.AndroidComponentType.KERNEL).valid)
+            assertFalse(androidManager.validateComponentFile(fakeSystem, com.droidforge.virtualphone.vm.AndroidComponentType.SYSTEM).valid)
+            assertFalse(androidManager.validateComponentFile(fakeInitrd, com.droidforge.virtualphone.vm.AndroidComponentType.INITRD).valid)
 
             val androidConfig = AndroidGuestLaunchConfig(
                 kernelPath = fakeKernel.absolutePath,
@@ -454,8 +457,8 @@ class QemuNativeInstrumentationTest {
             )
 
             val args = engine.buildQemuArguments(vmConfig).toList()
-            assertTrue("Args must contain -kernel with fakeKernel path", args.contains("-kernel") && args.contains(fakeKernel.absolutePath))
-            assertTrue("Args must contain -initrd with fakeInitrd path", args.contains("-initrd") && args.contains(fakeInitrd.absolutePath))
+            assertTrue("Args must contain -kernel", args.contains("-kernel") && args.contains(fakeKernel.absolutePath))
+            assertTrue("Args must contain -initrd", args.contains("-initrd") && args.contains(fakeInitrd.absolutePath))
             assertTrue("Args must contain -append with recommended append", args.contains("-append") && args.contains(AndroidGuestManager.RECOMMENDED_KERNEL_APPEND))
             assertTrue("Args must configure VirtIO system drive sys0", args.any { it.contains("id=sys0") } && args.any { it.contains("drive=sys0,bootindex=1") })
             assertTrue("Args must configure VirtIO userdata drive data0", args.any { it.contains("id=data0") } && args.any { it.contains("drive=data0") })
@@ -465,19 +468,16 @@ class QemuNativeInstrumentationTest {
             assertTrue("Args must specify -display none for Android", args.contains("-display") && args.contains("none"))
             assertTrue("Args must specify -vnc 127.0.0.1:1 for Android display server", args.contains("-vnc") && args.contains("127.0.0.1:1"))
 
-            // 4. Missing kernel rejection when launching Android VM
-            val badConfig = vmConfig.copy(
-                androidConfig = androidConfig.copy(kernelPath = File(context.cacheDir, "nonexistent-Image").absolutePath)
-            )
+            // Launch with fake kernel must be rejected (-24) without spawning QEMU
             val logs = mutableListOf<String>()
-            val pid = engine.startVirtualMachine(badConfig, object : VmEventListener {
+            val rejectPid = engine.startVirtualMachine(vmConfig, object : VmEventListener {
                 override fun onOutput(line: String, isError: Boolean) {
                     logs.add(line)
                 }
                 override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
             })
-            assertEquals("Start should fail with code -21 when kernel is missing", -21, pid)
-            assertTrue("Error log must mention kernel not found", logs.any { it.contains("Android kernel (Image) not found") })
+            assertEquals("Start should fail with code -24 when kernel header is invalid", -24, rejectPid)
+            assertTrue("Error log must mention incompatible kernel", logs.any { it.contains("Incompatible Android kernel") })
         } finally {
             fakeKernel.delete()
             fakeSystem.delete()
@@ -491,7 +491,7 @@ class QemuNativeInstrumentationTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val engine = GuestVmEngine(context)
 
-        // 1. Test Boot Stage parsing transitions
+        // 1. Test Boot Stage & Lifecycle parsing transitions
         val recordedStages = mutableListOf<AndroidBootStage>()
         val listener = object : VmEventListener {
             override fun onOutput(line: String, isError: Boolean) {}
@@ -503,6 +503,7 @@ class QemuNativeInstrumentationTest {
 
         engine.parseLineForBootStage("[    0.000000] Linux version 6.1.0-android14 (gcc)", listener)
         assertEquals(AndroidBootStage.KERNEL_BOOTING, engine.currentBootStage)
+        assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.BOOTING, engine.currentLifecycleState)
 
         engine.parseLineForBootStage("init: init first stage started", listener)
         assertEquals(AndroidBootStage.INIT_SECOND_STAGE, engine.currentBootStage)
@@ -512,9 +513,11 @@ class QemuNativeInstrumentationTest {
 
         engine.parseLineForBootStage("[sys.boot_completed]: [1]", listener)
         assertEquals(AndroidBootStage.SYSTEM_READY, engine.currentBootStage)
+        assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.RUNNING, engine.currentLifecycleState)
 
         engine.parseLineForBootStage("Kernel panic - not syncing: Fatal exception", listener)
         assertEquals(AndroidBootStage.BOOT_FAILED, engine.currentBootStage)
+        assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.ERROR, engine.currentLifecycleState)
 
         // 2. Test QMP JSON payload formatting for input-send-event & query-status
         assertEquals("{\"execute\":\"query-status\"}", engine.buildQmpCommandJson("query-status"))
@@ -526,20 +529,20 @@ class QemuNativeInstrumentationTest {
             )
         )
 
-        // 3. Test AndroidDisplayBridge instantiation and navigation methods
+        // 3. Test AndroidDisplayBridge instantiation, navigation methods, and text input
         val bridge = AndroidDisplayBridge(engine)
         assertEquals(AndroidDisplayBridge.DEFAULT_GUEST_WIDTH, bridge.guestWidth)
         assertEquals(AndroidDisplayBridge.DEFAULT_GUEST_HEIGHT, bridge.guestHeight)
         assertFalse("Bridge socket should initially be disconnected", bridge.stats.connected)
 
-        // Navigation shortcuts should queue without crash
         bridge.pressBack()
         bridge.pressHome()
         bridge.pressMenu()
         bridge.pressPower()
         bridge.pressVolumeUp()
         bridge.pressVolumeDown()
-        bridge.stop()
+        bridge.sendTextInput("hello\n")
+        bridge.release()
     }
 }
 

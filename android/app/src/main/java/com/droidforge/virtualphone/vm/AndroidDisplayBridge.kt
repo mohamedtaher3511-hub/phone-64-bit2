@@ -20,8 +20,15 @@ data class DisplayStats(
     val guestHeight: Int = 0,
     val framesRendered: Long = 0L,
     val fps: Int = 0,
+    val inputPath: String = "IDLE",
     val lastError: String? = null
 )
+
+enum class InputRoute {
+    NONE,
+    VNC_RFB,
+    QMP_VIRTIO
+}
 
 interface DisplayStatsListener {
     fun onStatsUpdated(stats: DisplayStats)
@@ -52,6 +59,37 @@ class AndroidDisplayBridge(
         private const val RFB_SERVER_CUT_TEXT = 3
 
         private const val MOVE_THROTTLE_MS = 28L
+
+        fun selectSingleInputRoute(
+            vncConnected: Boolean,
+            qmpAvailable: Boolean,
+            hasRfbRepresentation: Boolean
+        ): InputRoute {
+            return when {
+                vncConnected && hasRfbRepresentation -> InputRoute.VNC_RFB
+                qmpAvailable -> InputRoute.QMP_VIRTIO
+                else -> InputRoute.NONE
+            }
+        }
+
+        fun mapAsciiCharToQcodeAndKeySym(ch: Char): Pair<String, Int>? {
+            return when (ch) {
+                in 'a'..'z' -> ch.toString() to ch.code
+                in 'A'..'Z' -> ch.lowercaseChar().toString() to ch.code
+                in '0'..'9' -> ch.toString() to ch.code
+                ' ' -> "spc" to 0x0020
+                '\n' -> "ret" to 0xff0d
+                '\b' -> "backspace" to 0xff08
+                '.' -> "dot" to 0x002e
+                ',' -> "comma" to 0x002c
+                '-' -> "minus" to 0x002d
+                '/' -> "slash" to 0x002f
+                ':' -> "semicolon" to 0x003a
+                '=' -> "equal" to 0x003d
+                '_' -> "minus" to 0x005f
+                else -> if (ch.code in 0x20..0x7e) "spc" to ch.code else null
+            }
+        }
     }
 
     // Separate executors so the blocking display loop never starves touch/key injection
@@ -90,6 +128,13 @@ class AndroidDisplayBridge(
     fun stop() {
         isRunning.set(false)
         closeSocket()
+        updateStats { copy(connected = false, fps = 0, inputPath = "IDLE") }
+    }
+
+    fun release() {
+        stop()
+        displayExecutor.shutdownNow()
+        inputExecutor.shutdownNow()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -367,9 +412,9 @@ class AndroidDisplayBridge(
     }
 
     /**
-     * Translates Android touch event on SurfaceView into background-dispatched:
-     * 1. RFB PointerEvent over display socket
-     * 2. Valid QMP input-send-event JSON for VirtIO Tablet kernel delivery
+     * Translates Android touch event (tap, drag, long press, release) into a SINGLE clear QEMU input path:
+     * - When VNC RFB stream is connected, uses RFB_POINTER_EVENT exclusively.
+     * - Otherwise falls back to QMP input-send-event for VirtIO Tablet. Never sends both for one event.
      */
     fun handleTouchEvent(event: MotionEvent, surfaceWidth: Int, surfaceHeight: Int): Boolean {
         if (surfaceWidth <= 0 || surfaceHeight <= 0) return false
@@ -388,71 +433,108 @@ class AndroidDisplayBridge(
         val isDown = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)
 
         inputExecutor.execute {
-            // 1. Send via RFB socket if connected (runs safely off UI thread)
             val out = dataOut
-            if (out != null && stats.connected) {
-                try {
-                    val gX = (normX * guestWidth).toInt().coerceIn(0, (guestWidth - 1).coerceAtLeast(0))
-                    val gY = (normY * guestHeight).toInt().coerceIn(0, (guestHeight - 1).coerceAtLeast(0))
-                    synchronized(out) {
-                        out.writeByte(RFB_POINTER_EVENT)
-                        out.writeByte(if (isDown) 1 else 0)
-                        out.writeShort(gX)
-                        out.writeShort(gY)
-                        out.flush()
+            val route = selectSingleInputRoute(
+                vncConnected = (out != null && stats.connected),
+                qmpAvailable = engine.isRunning(),
+                hasRfbRepresentation = true
+            )
+            when (route) {
+                InputRoute.VNC_RFB -> {
+                    if (out != null) {
+                        try {
+                            val gX = (normX * guestWidth).toInt().coerceIn(0, (guestWidth - 1).coerceAtLeast(0))
+                            val gY = (normY * guestHeight).toInt().coerceIn(0, (guestHeight - 1).coerceAtLeast(0))
+                            synchronized(out) {
+                                out.writeByte(RFB_POINTER_EVENT)
+                                out.writeByte(if (isDown) 1 else 0)
+                                out.writeShort(gX)
+                                out.writeShort(gY)
+                                out.flush()
+                            }
+                            if (stats.inputPath != "VNC RFB") {
+                                updateStats { copy(inputPath = "VNC RFB") }
+                            }
+                        } catch (e: Exception) {
+                            updateStats { copy(lastError = "RFB pointer write failed: ${e.message}") }
+                        }
                     }
-                } catch (_: Exception) {}
-            }
-
-            // 2. Also send valid QMP input-send-event JSON for VirtIO Tablet
-            if (engine.isRunning()) {
-                val absX = (normX * 32767f).toInt().coerceIn(0, 32767)
-                val absY = (normY * 32767f).toInt().coerceIn(0, 32767)
-                val argsJson =
-                    """{"events":[{"type":"abs","data":{"axis":"x","value":$absX}},{"type":"abs","data":{"axis":"y","value":$absY}},{"type":"btn","data":{"down":$isDown,"button":"left"}}]}"""
-                engine.sendQmpCommand("input-send-event", argsJson)
+                }
+                InputRoute.QMP_VIRTIO -> {
+                    val absX = (normX * 32767f).toInt().coerceIn(0, 32767)
+                    val absY = (normY * 32767f).toInt().coerceIn(0, 32767)
+                    val argsJson =
+                        """{"events":[{"type":"abs","data":{"axis":"x","value":$absX}},{"type":"abs","data":{"axis":"y","value":$absY}},{"type":"btn","data":{"down":$isDown,"button":"left"}}]}"""
+                    engine.sendQmpCommand("input-send-event", argsJson)
+                    if (stats.inputPath != "QMP VirtIO") {
+                        updateStats { copy(inputPath = "QMP VirtIO") }
+                    }
+                }
+                InputRoute.NONE -> Unit
             }
         }
         return true
     }
 
     /**
-     * Injects key press into VirtIO Keyboard via valid QMP JSON and RFB KeyEvent
+     * Injects a key press over ONE path only (VNC RFB when connected & keySym != 0, otherwise QMP qcode).
      */
     fun sendKeyEvent(qcode: String, keySym: Int = 0) {
         inputExecutor.execute {
             val out = dataOut
-            if (out != null && keySym != 0) {
-                try {
-                    synchronized(out) {
-                        out.writeByte(RFB_KEY_EVENT)
-                        out.writeByte(1) // down
-                        out.writeShort(0) // padding
-                        out.writeInt(keySym)
-                        out.flush()
+            val route = selectSingleInputRoute(
+                vncConnected = (out != null && stats.connected),
+                qmpAvailable = engine.isRunning(),
+                hasRfbRepresentation = (keySym != 0)
+            )
+            when (route) {
+                InputRoute.VNC_RFB -> {
+                    if (out != null) {
+                        try {
+                            synchronized(out) {
+                                out.writeByte(RFB_KEY_EVENT)
+                                out.writeByte(1) // down
+                                out.writeShort(0) // padding
+                                out.writeInt(keySym)
+                                out.flush()
+                            }
+                            Thread.sleep(35)
+                            synchronized(out) {
+                                out.writeByte(RFB_KEY_EVENT)
+                                out.writeByte(0) // up
+                                out.writeShort(0) // padding
+                                out.writeInt(keySym)
+                                out.flush()
+                            }
+                        } catch (e: Exception) {
+                            updateStats { copy(lastError = "RFB key write failed: ${e.message}") }
+                        }
                     }
-                    Thread.sleep(40)
-                    synchronized(out) {
-                        out.writeByte(RFB_KEY_EVENT)
-                        out.writeByte(0) // up
-                        out.writeShort(0) // padding
-                        out.writeInt(keySym)
-                        out.flush()
-                    }
-                } catch (_: Exception) {}
-            }
-
-            if (engine.isRunning()) {
-                val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
-                val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
-                engine.sendQmpCommand("input-send-event", qmpDownArgs)
-                Thread.sleep(40)
-                engine.sendQmpCommand("input-send-event", qmpUpArgs)
+                }
+                InputRoute.QMP_VIRTIO -> {
+                    val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
+                    val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
+                    engine.sendQmpCommand("input-send-event", qmpDownArgs)
+                    Thread.sleep(35)
+                    engine.sendQmpCommand("input-send-event", qmpUpArgs)
+                }
+                InputRoute.NONE -> Unit
             }
         }
     }
 
-    // Android Navigation Shortcuts
+    /**
+     * Sends plain text string character-by-character through the active single input path.
+     */
+    fun sendTextInput(text: String) {
+        if (text.isEmpty()) return
+        for (ch in text) {
+            val mapped = mapAsciiCharToQcodeAndKeySym(ch) ?: continue
+            sendKeyEvent(mapped.first, mapped.second)
+        }
+    }
+
+    // Android Navigation Shortcuts (hardware buttons go via single path cleanly)
     fun pressBack() = sendKeyEvent("ac_back", 0xff1b)
     fun pressHome() = sendKeyEvent("ac_home", 0xff50)
     fun pressMenu() = sendKeyEvent("menu", 0xff67)

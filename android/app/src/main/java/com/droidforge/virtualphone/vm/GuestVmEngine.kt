@@ -25,6 +25,7 @@ data class AndroidGuestLaunchConfig(
     val systemDiskFormat: String = "raw",
     val vendorDiskPath: String? = null,
     val vendorDiskFormat: String = "raw",
+    val dtbPath: String? = null,
     val userdataDiskPath: String? = null,
     val kernelAppend: String = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
     val enableVirtioGpu: Boolean = true,
@@ -54,6 +55,16 @@ sealed class QemuBinaryStatus {
     data class Failed(val path: String, val reason: String) : QemuBinaryStatus()
 }
 
+enum class VmLifecycleState {
+    OFFLINE,
+    PREPARING,
+    BOOTING,
+    RUNNING,
+    PAUSED,
+    STOPPED,
+    ERROR
+}
+
 enum class AndroidBootStage {
     OFFLINE,
     STARTING_QEMU,
@@ -70,6 +81,7 @@ interface VmEventListener {
     fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
     fun onGuestConfirmed(pid: Int, qmpSummary: String?) {}
     fun onBootStageChanged(stage: AndroidBootStage, detail: String) {}
+    fun onLifecycleStateChanged(state: VmLifecycleState, detail: String) {}
 }
 
 class GuestVmEngine(private val context: Context) {
@@ -105,6 +117,10 @@ class GuestVmEngine(private val context: Context) {
     var currentBootStage: AndroidBootStage = AndroidBootStage.OFFLINE
         private set
 
+    @Volatile
+    var currentLifecycleState: VmLifecycleState = VmLifecycleState.OFFLINE
+        private set
+
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
     private val diskManager = DiskImageManager(context)
@@ -113,6 +129,11 @@ class GuestVmEngine(private val context: Context) {
     @Volatile
     var currentPid: Int = -1
         private set
+
+    private fun updateLifecycle(state: VmLifecycleState, detail: String, listener: VmEventListener?) {
+        currentLifecycleState = state
+        listener?.onLifecycleStateChanged(state, detail)
+    }
 
     fun isHost64Bit(): Boolean = Process.is64Bit()
 
@@ -236,6 +257,9 @@ class GuestVmEngine(private val context: Context) {
             if (!android.initrdPath.isNullOrBlank() && File(android.initrdPath).exists()) {
                 args += listOf("-initrd", android.initrdPath)
             }
+            if (!android.dtbPath.isNullOrBlank() && File(android.dtbPath).exists()) {
+                args += listOf("-dtb", android.dtbPath)
+            }
             if (android.kernelAppend.isNotBlank()) {
                 args += listOf("-append", android.kernelAppend)
             }
@@ -309,9 +333,12 @@ class GuestVmEngine(private val context: Context) {
     }
 
     fun startVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
+        updateLifecycle(VmLifecycleState.PREPARING, "Validating QEMU binary and guest images...", listener)
         val qemuBin = getNativeQemuBinaryPath()
         if (!nativeFileExistsExecutable(qemuBin)) {
-            listener.onOutput("ERROR: Compiled QEMU binary missing or non-executable at $qemuBin", true)
+            val err = "ERROR: Compiled QEMU binary missing or non-executable at $qemuBin"
+            listener.onOutput(err, true)
+            updateLifecycle(VmLifecycleState.ERROR, err, listener)
             listener.onStateChanged(false, -1, -2)
             return -2
         }
@@ -319,26 +346,102 @@ class GuestVmEngine(private val context: Context) {
         if (config.osType == GuestOsType.ANDROID) {
             val android = config.androidConfig
             if (android == null) {
-                listener.onOutput("ERROR: Android launch configuration is missing.", true)
+                val err = "ERROR: Android launch configuration is missing."
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -20)
                 return -20
             }
+            val androidManager = AndroidGuestManager(context)
             val kernelFile = File(android.kernelPath)
             if (!kernelFile.exists() || kernelFile.length() <= 0L) {
-                listener.onOutput("ERROR: Android kernel (Image) not found at ${android.kernelPath}", true)
+                val err = "ERROR: Android kernel (Image) not found at ${android.kernelPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -21)
                 return -21
             }
+            val kernelCheck = androidManager.validateComponentFile(kernelFile, AndroidComponentType.KERNEL)
+            if (!kernelCheck.valid) {
+                val err = "ERROR: Incompatible Android kernel (${kernelFile.name}): ${kernelCheck.reason}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                listener.onStateChanged(false, -1, -24)
+                return -24
+            }
+
             val systemFile = File(android.systemDiskPath)
             if (!systemFile.exists() || systemFile.length() <= 0L) {
-                listener.onOutput("ERROR: Android system partition not found at ${android.systemDiskPath}", true)
+                val err = "ERROR: Android system partition not found at ${android.systemDiskPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -22)
                 return -22
             }
+            val sysCheck = androidManager.validateComponentFile(systemFile, AndroidComponentType.SYSTEM)
+            if (!sysCheck.valid) {
+                val err = "ERROR: Incompatible Android system image (${systemFile.name}): ${sysCheck.reason}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                listener.onStateChanged(false, -1, -25)
+                return -25
+            }
+
+            if (!android.initrdPath.isNullOrBlank()) {
+                val initrdCheck = androidManager.validateComponentFile(File(android.initrdPath), AndroidComponentType.INITRD)
+                if (!initrdCheck.valid) {
+                    val err = "ERROR: Incompatible Android ramdisk: ${initrdCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -26)
+                    return -26
+                }
+            }
+
+            if (!android.vendorDiskPath.isNullOrBlank()) {
+                val vendorCheck = androidManager.validateComponentFile(File(android.vendorDiskPath), AndroidComponentType.VENDOR)
+                if (!vendorCheck.valid) {
+                    val err = "ERROR: Incompatible Android vendor image: ${vendorCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -27)
+                    return -27
+                }
+            }
+
+            if (!android.dtbPath.isNullOrBlank()) {
+                val dtbCheck = androidManager.validateComponentFile(File(android.dtbPath), AndroidComponentType.DTB)
+                if (!dtbCheck.valid) {
+                    val err = "ERROR: Incompatible DTB file: ${dtbCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -28)
+                    return -28
+                }
+            }
+
             if (!android.userdataDiskPath.isNullOrBlank()) {
                 val userdataFile = File(android.userdataDiskPath)
                 if (!userdataFile.exists() || userdataFile.length() <= 0L) {
-                    listener.onOutput("ERROR: Android userdata disk not found at ${android.userdataDiskPath}. Tap 'Initialize Userdata' first.", true)
+                    val err = "ERROR: Android userdata disk not found at ${android.userdataDiskPath}. Tap 'Initialize Userdata' first."
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -23)
+                    return -23
+                }
+                val ubuntuDiskCanonical = File(diskManager.getDefaultDiskPath()).canonicalPath
+                if (userdataFile.canonicalPath == ubuntuDiskCanonical) {
+                    val err = "ERROR: Android userdata cannot use Ubuntu disk path ($ubuntuDiskCanonical)."
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -29)
+                    return -29
+                }
+                val userdataValidation = diskManager.validateQcow2File(userdataFile)
+                if (!userdataValidation.valid) {
+                    val err = "ERROR: Invalid Android userdata QCOW2: ${userdataValidation.errorMessage}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
                     listener.onStateChanged(false, -1, -23)
                     return -23
                 }
@@ -346,26 +449,34 @@ class GuestVmEngine(private val context: Context) {
         } else {
             // Ubuntu Guest validation
             if (config.diskPath.isBlank()) {
-                listener.onOutput("ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' or 'Download Ubuntu ARM64' first.", true)
+                val err = "ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' or 'Download Ubuntu ARM64' first."
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -10)
                 return -10
             }
 
             val diskFile = File(config.diskPath)
             if (!diskFile.exists() || !diskFile.isFile) {
-                listener.onOutput("ERROR: Guest disk image not found at ${config.diskPath}", true)
+                val err = "ERROR: Guest disk image not found at ${config.diskPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -10)
                 return -10
             }
             if (!diskFile.canRead() || diskFile.length() <= 0L) {
-                listener.onOutput("ERROR: Guest disk image cannot be read or is empty at ${config.diskPath}", true)
+                val err = "ERROR: Guest disk image cannot be read or is empty at ${config.diskPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -11)
                 return -11
             }
             if (config.diskFormat.equals("qcow2", ignoreCase = true)) {
                 val validation = diskManager.validateQcow2File(diskFile)
                 if (!validation.valid) {
-                    listener.onOutput("ERROR: Invalid QCOW2 disk image (${diskFile.name}): ${validation.errorMessage}", true)
+                    val err = "ERROR: Invalid QCOW2 disk image (${diskFile.name}): ${validation.errorMessage}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
                     listener.onStateChanged(false, -1, -11)
                     return -11
                 }
@@ -400,7 +511,9 @@ class GuestVmEngine(private val context: Context) {
             context.filesDir.absolutePath
         )
         if (pid <= 0) {
-            listener.onOutput("ERROR: nativeStartQemu failed with code $pid", true)
+            val err = "ERROR: nativeStartQemu failed with code $pid"
+            listener.onOutput(err, true)
+            updateLifecycle(VmLifecycleState.ERROR, err, listener)
             listener.onStateChanged(false, -1, pid)
             return pid
         }
@@ -408,6 +521,7 @@ class GuestVmEngine(private val context: Context) {
         currentPid = pid
         if (nativeIsProcessAlive(pid)) {
             currentBootStage = AndroidBootStage.STARTING_QEMU
+            updateLifecycle(VmLifecycleState.BOOTING, "QEMU pid=$pid started; awaiting guest kernel/boot proof", listener)
             listener.onBootStageChanged(AndroidBootStage.STARTING_QEMU, "QEMU pid=$pid alive")
             listener.onStateChanged(true, pid, null)
             startProcessMonitor(pid, listener)
@@ -421,7 +535,9 @@ class GuestVmEngine(private val context: Context) {
 
             val exitCode = nativeGetLastExitCode()
             currentPid = -1
-            listener.onOutput("ERROR: QEMU exited immediately with code $exitCode", true)
+            val err = "ERROR: QEMU exited immediately with code $exitCode"
+            listener.onOutput(err, true)
+            updateLifecycle(VmLifecycleState.ERROR, err, listener)
             listener.onStateChanged(false, -1, exitCode)
             return -1
         }
@@ -432,7 +548,7 @@ class GuestVmEngine(private val context: Context) {
         val curr = currentBootStage
         val newStage = when {
             line.contains("Kernel panic") || line.contains("Internal error: Oops") || line.contains("init: Failed to") -> AndroidBootStage.BOOT_FAILED
-            line.contains("boot_completed") || line.contains("sys.boot_completed=1") || line.contains("Android Runtime") || line.contains("login:") -> AndroidBootStage.SYSTEM_READY
+            line.contains("boot_completed") || line.contains("sys.boot_completed=1") || line.contains("ActivityManager: Displayed") || line.contains("virt:/") || line.contains("login:") -> AndroidBootStage.SYSTEM_READY
             line.contains("SurfaceFlinger") || line.contains("virtio_gpu") || line.contains("hwcomposer") -> AndroidBootStage.GRAPHICS_ACTIVE
             line.contains("init: init first stage") || line.contains("init: init second stage") || line.contains("init: Loaded") -> AndroidBootStage.INIT_SECOND_STAGE
             line.contains("Booting Linux on physical CPU") || line.contains("Linux version") || line.contains("[    0.000000]") -> AndroidBootStage.KERNEL_BOOTING
@@ -441,6 +557,11 @@ class GuestVmEngine(private val context: Context) {
         if (newStage != null && (newStage == AndroidBootStage.BOOT_FAILED || newStage.ordinal > curr.ordinal)) {
             currentBootStage = newStage
             listener.onBootStageChanged(newStage, line)
+            when (newStage) {
+                AndroidBootStage.SYSTEM_READY -> updateLifecycle(VmLifecycleState.RUNNING, "Guest OS booted: $line", listener)
+                AndroidBootStage.BOOT_FAILED -> updateLifecycle(VmLifecycleState.ERROR, "Guest kernel/init failure: $line", listener)
+                else -> updateLifecycle(VmLifecycleState.BOOTING, "Boot stage: ${newStage.name}", listener)
+            }
         }
     }
 
@@ -535,8 +656,11 @@ class GuestVmEngine(private val context: Context) {
                         currentPid = -1
                         monitoring.set(false)
                         currentBootStage = AndroidBootStage.OFFLINE
-                        listener.onBootStageChanged(AndroidBootStage.OFFLINE, "QEMU process pid=$pid terminated (exit=$exitCode)")
-                        listener.onOutput("QEMU process pid=$pid terminated (exit=$exitCode)", exitCode != 0)
+                        val exitState = if (exitCode == 0) VmLifecycleState.STOPPED else VmLifecycleState.ERROR
+                        val exitMsg = "QEMU process pid=$pid terminated (exit=$exitCode)"
+                        updateLifecycle(exitState, exitMsg, listener)
+                        listener.onBootStageChanged(AndroidBootStage.OFFLINE, exitMsg)
+                        listener.onOutput(exitMsg, exitCode != 0)
                         listener.onStateChanged(false, -1, exitCode)
                         break
                     }
@@ -550,7 +674,10 @@ class GuestVmEngine(private val context: Context) {
                                 confirmedExecution = true
                                 if (currentBootStage == AndroidBootStage.STARTING_QEMU) {
                                     currentBootStage = AndroidBootStage.QMP_CONNECTED
-                                    listener.onBootStageChanged(AndroidBootStage.QMP_CONNECTED, "QMP monitor verified live VM")
+                                    listener.onBootStageChanged(AndroidBootStage.QMP_CONNECTED, "QMP monitor verified live QEMU vCPU")
+                                }
+                                if (qmpReply.contains("\"paused\"")) {
+                                    updateLifecycle(VmLifecycleState.PAUSED, "QMP reports VM paused", listener)
                                 }
                                 listener.onOutput("[QMP] Confirmed active VM: $qmpReply", false)
                                 listener.onGuestConfirmed(pid, qmpReply)
@@ -622,6 +749,7 @@ class GuestVmEngine(private val context: Context) {
         val exitCode = nativeStopQemu(pid, force)
         currentPid = -1
         currentBootStage = AndroidBootStage.OFFLINE
+        updateLifecycle(VmLifecycleState.STOPPED, "VM stopped by user (exit=$exitCode)", listener)
         listener?.onBootStageChanged(AndroidBootStage.OFFLINE, "VM stopped by user (exit=$exitCode)")
         listener?.onStateChanged(false, -1, exitCode)
         return exitCode

@@ -159,8 +159,8 @@ jobs:
             done
           } | tee "$GITHUB_WORKSPACE/apk-elf-verification-arm64.txt"
 
-          OUT_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-arm64-v8a.apk"
-          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk"
+          OUT_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM64.apk"
+          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM64-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
           cp "$TEST_APK_PATH" "$OUT_TEST_APK"
           test -s "$OUT_APK"
@@ -208,11 +208,11 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: DroidForge-Pro-arm64-v8a
+          name: Virtual-Phone-ARM64
           if-no-files-found: error
           path: |
-            output_apks/DroidForge-Pro-arm64-v8a.apk
-            output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk
+            output_apks/Virtual-Phone-ARM64.apk
+            output_apks/Virtual-Phone-ARM64-androidTest.apk
 
   build-arm32:
     name: Cross-Compile QEMU 9.1.0 (armeabi-v7a) & Build APK
@@ -373,8 +373,8 @@ jobs:
             done
           } | tee "$GITHUB_WORKSPACE/apk-elf-verification-arm32.txt"
 
-          OUT_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-armeabi-v7a.apk"
-          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk"
+          OUT_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM32.apk"
+          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM32-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
           cp "$TEST_APK_PATH" "$OUT_TEST_APK"
           test -s "$OUT_APK"
@@ -422,8 +422,8 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: DroidForge-Pro-armeabi-v7a
+          name: Virtual-Phone-ARM32
           if-no-files-found: error
           path: |
-            output_apks/DroidForge-Pro-armeabi-v7a.apk
-            output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk
+            output_apks/Virtual-Phone-ARM32.apk
+            output_apks/Virtual-Phone-ARM32-androidTest.apk

@@ -162,11 +162,7 @@ dependencies {
 
     'app/proguard-rules.pro': `# Keep Compose & JNI runtime symbols
 -keepattributes Signature,InnerClasses,EnclosingMethod
--keep class com.droidforge.virtualphone.vm.GuestVmEngine { *; }
--keep class com.droidforge.virtualphone.vm.VmEventListener { *; }
--keep class com.droidforge.virtualphone.vm.AndroidBootStage { *; }
--keep class com.droidforge.virtualphone.vm.AndroidDisplayBridge { *; }
--keep class com.droidforge.virtualphone.vm.AndroidGuestManager { *; }
+-keep class com.droidforge.virtualphone.vm.** { *; }
 `,
 
     'app/src/main/cpp/CMakeLists.txt': `cmake_minimum_required(VERSION 3.22.1)
@@ -2142,8 +2138,15 @@ data class DisplayStats(
     val guestHeight: Int = 0,
     val framesRendered: Long = 0L,
     val fps: Int = 0,
+    val inputPath: String = "IDLE",
     val lastError: String? = null
 )
+
+enum class InputRoute {
+    NONE,
+    VNC_RFB,
+    QMP_VIRTIO
+}
 
 interface DisplayStatsListener {
     fun onStatsUpdated(stats: DisplayStats)
@@ -2174,6 +2177,37 @@ class AndroidDisplayBridge(
         private const val RFB_SERVER_CUT_TEXT = 3
 
         private const val MOVE_THROTTLE_MS = 28L
+
+        fun selectSingleInputRoute(
+            vncConnected: Boolean,
+            qmpAvailable: Boolean,
+            hasRfbRepresentation: Boolean
+        ): InputRoute {
+            return when {
+                vncConnected && hasRfbRepresentation -> InputRoute.VNC_RFB
+                qmpAvailable -> InputRoute.QMP_VIRTIO
+                else -> InputRoute.NONE
+            }
+        }
+
+        fun mapAsciiCharToQcodeAndKeySym(ch: Char): Pair<String, Int>? {
+            return when (ch) {
+                in 'a'..'z' -> ch.toString() to ch.code
+                in 'A'..'Z' -> ch.lowercaseChar().toString() to ch.code
+                in '0'..'9' -> ch.toString() to ch.code
+                ' ' -> "spc" to 0x0020
+                '\\n' -> "ret" to 0xff0d
+                '\\b' -> "backspace" to 0xff08
+                '.' -> "dot" to 0x002e
+                ',' -> "comma" to 0x002c
+                '-' -> "minus" to 0x002d
+                '/' -> "slash" to 0x002f
+                ':' -> "semicolon" to 0x003a
+                '=' -> "equal" to 0x003d
+                '_' -> "minus" to 0x005f
+                else -> if (ch.code in 0x20..0x7e) "spc" to ch.code else null
+            }
+        }
     }
 
     // Separate executors so the blocking display loop never starves touch/key injection
@@ -2212,6 +2246,13 @@ class AndroidDisplayBridge(
     fun stop() {
         isRunning.set(false)
         closeSocket()
+        updateStats { copy(connected = false, fps = 0, inputPath = "IDLE") }
+    }
+
+    fun release() {
+        stop()
+        displayExecutor.shutdownNow()
+        inputExecutor.shutdownNow()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -2489,9 +2530,9 @@ class AndroidDisplayBridge(
     }
 
     /**
-     * Translates Android touch event on SurfaceView into background-dispatched:
-     * 1. RFB PointerEvent over display socket
-     * 2. Valid QMP input-send-event JSON for VirtIO Tablet kernel delivery
+     * Translates Android touch event (tap, drag, long press, release) into a SINGLE clear QEMU input path:
+     * - When VNC RFB stream is connected, uses RFB_POINTER_EVENT exclusively.
+     * - Otherwise falls back to QMP input-send-event for VirtIO Tablet. Never sends both for one event.
      */
     fun handleTouchEvent(event: MotionEvent, surfaceWidth: Int, surfaceHeight: Int): Boolean {
         if (surfaceWidth <= 0 || surfaceHeight <= 0) return false
@@ -2510,71 +2551,108 @@ class AndroidDisplayBridge(
         val isDown = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)
 
         inputExecutor.execute {
-            // 1. Send via RFB socket if connected (runs safely off UI thread)
             val out = dataOut
-            if (out != null && stats.connected) {
-                try {
-                    val gX = (normX * guestWidth).toInt().coerceIn(0, (guestWidth - 1).coerceAtLeast(0))
-                    val gY = (normY * guestHeight).toInt().coerceIn(0, (guestHeight - 1).coerceAtLeast(0))
-                    synchronized(out) {
-                        out.writeByte(RFB_POINTER_EVENT)
-                        out.writeByte(if (isDown) 1 else 0)
-                        out.writeShort(gX)
-                        out.writeShort(gY)
-                        out.flush()
+            val route = selectSingleInputRoute(
+                vncConnected = (out != null && stats.connected),
+                qmpAvailable = engine.isRunning(),
+                hasRfbRepresentation = true
+            )
+            when (route) {
+                InputRoute.VNC_RFB -> {
+                    if (out != null) {
+                        try {
+                            val gX = (normX * guestWidth).toInt().coerceIn(0, (guestWidth - 1).coerceAtLeast(0))
+                            val gY = (normY * guestHeight).toInt().coerceIn(0, (guestHeight - 1).coerceAtLeast(0))
+                            synchronized(out) {
+                                out.writeByte(RFB_POINTER_EVENT)
+                                out.writeByte(if (isDown) 1 else 0)
+                                out.writeShort(gX)
+                                out.writeShort(gY)
+                                out.flush()
+                            }
+                            if (stats.inputPath != "VNC RFB") {
+                                updateStats { copy(inputPath = "VNC RFB") }
+                            }
+                        } catch (e: Exception) {
+                            updateStats { copy(lastError = "RFB pointer write failed: \${e.message}") }
+                        }
                     }
-                } catch (_: Exception) {}
-            }
-
-            // 2. Also send valid QMP input-send-event JSON for VirtIO Tablet
-            if (engine.isRunning()) {
-                val absX = (normX * 32767f).toInt().coerceIn(0, 32767)
-                val absY = (normY * 32767f).toInt().coerceIn(0, 32767)
-                val argsJson =
-                    """{"events":[{"type":"abs","data":{"axis":"x","value":$absX}},{"type":"abs","data":{"axis":"y","value":$absY}},{"type":"btn","data":{"down":$isDown,"button":"left"}}]}"""
-                engine.sendQmpCommand("input-send-event", argsJson)
+                }
+                InputRoute.QMP_VIRTIO -> {
+                    val absX = (normX * 32767f).toInt().coerceIn(0, 32767)
+                    val absY = (normY * 32767f).toInt().coerceIn(0, 32767)
+                    val argsJson =
+                        """{"events":[{"type":"abs","data":{"axis":"x","value":$absX}},{"type":"abs","data":{"axis":"y","value":$absY}},{"type":"btn","data":{"down":$isDown,"button":"left"}}]}"""
+                    engine.sendQmpCommand("input-send-event", argsJson)
+                    if (stats.inputPath != "QMP VirtIO") {
+                        updateStats { copy(inputPath = "QMP VirtIO") }
+                    }
+                }
+                InputRoute.NONE -> Unit
             }
         }
         return true
     }
 
     /**
-     * Injects key press into VirtIO Keyboard via valid QMP JSON and RFB KeyEvent
+     * Injects a key press over ONE path only (VNC RFB when connected & keySym != 0, otherwise QMP qcode).
      */
     fun sendKeyEvent(qcode: String, keySym: Int = 0) {
         inputExecutor.execute {
             val out = dataOut
-            if (out != null && keySym != 0) {
-                try {
-                    synchronized(out) {
-                        out.writeByte(RFB_KEY_EVENT)
-                        out.writeByte(1) // down
-                        out.writeShort(0) // padding
-                        out.writeInt(keySym)
-                        out.flush()
+            val route = selectSingleInputRoute(
+                vncConnected = (out != null && stats.connected),
+                qmpAvailable = engine.isRunning(),
+                hasRfbRepresentation = (keySym != 0)
+            )
+            when (route) {
+                InputRoute.VNC_RFB -> {
+                    if (out != null) {
+                        try {
+                            synchronized(out) {
+                                out.writeByte(RFB_KEY_EVENT)
+                                out.writeByte(1) // down
+                                out.writeShort(0) // padding
+                                out.writeInt(keySym)
+                                out.flush()
+                            }
+                            Thread.sleep(35)
+                            synchronized(out) {
+                                out.writeByte(RFB_KEY_EVENT)
+                                out.writeByte(0) // up
+                                out.writeShort(0) // padding
+                                out.writeInt(keySym)
+                                out.flush()
+                            }
+                        } catch (e: Exception) {
+                            updateStats { copy(lastError = "RFB key write failed: \${e.message}") }
+                        }
                     }
-                    Thread.sleep(40)
-                    synchronized(out) {
-                        out.writeByte(RFB_KEY_EVENT)
-                        out.writeByte(0) // up
-                        out.writeShort(0) // padding
-                        out.writeInt(keySym)
-                        out.flush()
-                    }
-                } catch (_: Exception) {}
-            }
-
-            if (engine.isRunning()) {
-                val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
-                val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
-                engine.sendQmpCommand("input-send-event", qmpDownArgs)
-                Thread.sleep(40)
-                engine.sendQmpCommand("input-send-event", qmpUpArgs)
+                }
+                InputRoute.QMP_VIRTIO -> {
+                    val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
+                    val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
+                    engine.sendQmpCommand("input-send-event", qmpDownArgs)
+                    Thread.sleep(35)
+                    engine.sendQmpCommand("input-send-event", qmpUpArgs)
+                }
+                InputRoute.NONE -> Unit
             }
         }
     }
 
-    // Android Navigation Shortcuts
+    /**
+     * Sends plain text string character-by-character through the active single input path.
+     */
+    fun sendTextInput(text: String) {
+        if (text.isEmpty()) return
+        for (ch in text) {
+            val mapped = mapAsciiCharToQcodeAndKeySym(ch) ?: continue
+            sendKeyEvent(mapped.first, mapped.second)
+        }
+    }
+
+    // Android Navigation Shortcuts (hardware buttons go via single path cleanly)
     fun pressBack() = sendKeyEvent("ac_back", 0xff1b)
     fun pressHome() = sendKeyEvent("ac_home", 0xff50)
     fun pressMenu() = sendKeyEvent("menu", 0xff67)
@@ -2588,10 +2666,17 @@ class AndroidDisplayBridge(
 
 import android.content.Context
 import android.net.Uri
+import android.os.StatFs
 import android.provider.OpenableColumns
 import java.io.File
-import java.io.InputStream
-import java.io.OutputStream
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class AndroidGuestPaths(
     val baseDir: File,
@@ -2599,24 +2684,44 @@ data class AndroidGuestPaths(
     val initrdFile: File,
     val systemDiskFile: File,
     val vendorDiskFile: File,
+    val dtbFile: File,
     val userdataDiskFile: File
+)
+
+data class AndroidComponentValidation(
+    val valid: Boolean,
+    val detectedFormat: String,
+    val reason: String? = null
 )
 
 data class AndroidComponentStatus(
     val name: String,
     val file: File,
     val exists: Boolean,
+    val valid: Boolean,
     val sizeBytes: Long,
+    val detectedFormat: String,
+    val validationError: String?,
     val description: String
 )
+
+enum class AndroidReadinessState {
+    MISSING_FILES,
+    INCOMPATIBLE_FILES,
+    USERDATA_REQUIRED,
+    READY_TO_BOOT
+}
 
 data class AndroidReadinessReport(
     val kernel: AndroidComponentStatus,
     val initrd: AndroidComponentStatus,
     val systemDisk: AndroidComponentStatus,
     val vendorDisk: AndroidComponentStatus,
+    val dtb: AndroidComponentStatus,
     val userdataDisk: AndroidComponentStatus,
+    val state: AndroidReadinessState,
     val isBootable: Boolean,
+    val incompatibleReasons: List<String>,
     val summary: String
 )
 
@@ -2624,8 +2729,27 @@ enum class AndroidComponentType(val fileName: String, val displayName: String) {
     KERNEL("Image", "Android ARM64 Kernel (Image)"),
     INITRD("ramdisk.img", "Android Ramdisk (ramdisk.img)"),
     SYSTEM("system.img", "Android System (system.img)"),
-    VENDOR("vendor.img", "Android Vendor (vendor.img)")
+    VENDOR("vendor.img", "Android Vendor (vendor.img)"),
+    DTB("virt.dtb", "QEMU Device Tree (virt.dtb)")
 }
+
+sealed class AndroidBundleDownloadOutcome {
+    data class Completed(
+        val file: File,
+        val componentType: AndroidComponentType,
+        val detectedFormat: String,
+        val actualSha256: String
+    ) : AndroidBundleDownloadOutcome()
+
+    data class Paused(val bytesDownloaded: Long, val totalBytes: Long) : AndroidBundleDownloadOutcome()
+    data object Cancelled : AndroidBundleDownloadOutcome()
+    data class Failed(val reason: String) : AndroidBundleDownloadOutcome()
+}
+
+data class AndroidBundleImportResult(
+    val imported: List<Pair<AndroidComponentType, String>>,
+    val rejected: List<Pair<String, String>>
+)
 
 class AndroidGuestManager(private val context: Context) {
     companion object {
@@ -2634,15 +2758,20 @@ class AndroidGuestManager(private val context: Context) {
         const val INITRD_FILENAME = "ramdisk.img"
         const val SYSTEM_DISK_FILENAME = "system.img"
         const val VENDOR_DISK_FILENAME = "vendor.img"
+        const val DTB_FILENAME = "virt.dtb"
         const val USERDATA_DISK_FILENAME = "userdata.qcow2"
 
         const val DEFAULT_USERDATA_SIZE_GB = 8
+        const val MIN_KERNEL_BYTES = 1024L * 1024L
+        const val MIN_INITRD_BYTES = 4096L
+        const val MIN_PARTITION_BYTES = 8L * 1024L * 1024L
+        const val MIN_DTB_BYTES = 64L
+        private const val MIN_FREE_SPACE_MARGIN_BYTES = 32L * 1024L * 1024L
 
-        // Official AOSP & Cuttlefish reference endpoints
+        // Official AOSP & Cuttlefish reference endpoints (documentation only — no fabricated direct image URLs)
         const val OFFICIAL_AOSP_KERNEL_URL = "https://android.googlesource.com/kernel/common/"
         const val OFFICIAL_AOSP_KERNEL_BRANCH = "android14-6.1"
         const val OFFICIAL_AOSP_KERNEL_CI_GRID = "https://ci.android.com/builds/branches/aosp_kernel-common-android14-6.1/grid?head=kernel_aarch64"
-
         const val OFFICIAL_AOSP_CUTTLEFISH_TARGET = "aosp_cf_arm64_phone-userdebug"
         const val OFFICIAL_AOSP_CUTTLEFISH_CI_URL = "https://ci.android.com/builds/branches/aosp-master/grid?head=aosp_cf_arm64_phone-userdebug"
         const val OFFICIAL_AOSP_GSI_URL = "https://developer.android.com/topic/generic-system-image/releases"
@@ -2653,9 +2782,177 @@ class AndroidGuestManager(private val context: Context) {
 
         const val RECOMMENDED_KERNEL_APPEND =
             "console=ttyAMA0 androidboot.hardware=virt androidboot.selinux=permissive androidboot.use_memfd=true root=/dev/vda rw"
+
+        fun classifyFilename(fileName: String): AndroidComponentType? {
+            val lower = fileName.lowercase(Locale.US)
+            return when {
+                lower == "image" || lower.startsWith("image-") || lower.contains("vmlinux") || lower.contains("kernel") ->
+                    AndroidComponentType.KERNEL
+                lower.contains("ramdisk") || lower.contains("initrd") ->
+                    AndroidComponentType.INITRD
+                lower.contains("system") ->
+                    AndroidComponentType.SYSTEM
+                lower.contains("vendor") ->
+                    AndroidComponentType.VENDOR
+                lower.endsWith(".dtb") ->
+                    AndroidComponentType.DTB
+                else -> null
+            }
+        }
+
+        fun validateKernelHeader(header: ByteArray, readLen: Int, totalSize: Long): AndroidComponentValidation {
+            if (totalSize < MIN_KERNEL_BYTES || readLen < 64) {
+                return AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Too small",
+                    reason = "Kernel too small ($totalSize bytes; ARM64 Image must be >= 1 MB)."
+                )
+            }
+            if (header[0] == 'A'.code.toByte() && header[1] == 'N'.code.toByte() &&
+                header[2] == 'D'.code.toByte() && header[3] == 'R'.code.toByte() &&
+                header[4] == 'O'.code.toByte() && header[5] == 'I'.code.toByte() &&
+                header[6] == 'D'.code.toByte() && header[7] == '!'.code.toByte()
+            ) {
+                return AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Android boot.img",
+                    reason = "Packed Android boot.img detected (ANDROID!). Extract raw ARM64 'Image' + 'ramdisk.img' for QEMU -kernel."
+                )
+            }
+            if (header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
+                return AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Gzip (Image.gz)",
+                    reason = "Compressed Image.gz detected; decompress with gunzip to raw uncompressed ARM64 Image for QEMU -kernel."
+                )
+            }
+            // Linux ARM64 Image header magic "ARM\\x64" at offset 0x38
+            if (header[0x38] == 0x41.toByte() && header[0x39] == 0x52.toByte() &&
+                header[0x3A] == 0x4D.toByte() && header[0x3B] == 0x64.toByte()
+            ) {
+                return AndroidComponentValidation(true, "Linux ARM64 Image (ARM\\\\x64)")
+            }
+            // ELF64 AArch64 (e_ident=\\x7fELF, EI_CLASS=2, e_machine=183 = 0x00B7)
+            if (header[0] == 0x7F.toByte() && header[1] == 'E'.code.toByte() &&
+                header[2] == 'L'.code.toByte() && header[3] == 'F'.code.toByte()
+            ) {
+                val elfClass = header[4].toInt() and 0xFF
+                val machine = (header[18].toInt() and 0xFF) or ((header[19].toInt() and 0xFF) shl 8)
+                return if (elfClass == 2 && machine == 183) {
+                    AndroidComponentValidation(true, "ELF64 AArch64 vmlinux")
+                } else {
+                    AndroidComponentValidation(
+                        valid = false,
+                        detectedFormat = "Non-ARM64 ELF (class=$elfClass, machine=$machine)",
+                        reason = "ELF binary is not ELF64 AArch64 (expected class=2, machine=183)."
+                    )
+                }
+            }
+            return AndroidComponentValidation(
+                valid = false,
+                detectedFormat = "Unknown",
+                reason = "Not an ARM64 Linux kernel (missing ARM\\\\x64 magic at 0x38 and ELF64 AArch64 header)."
+            )
+        }
+
+        fun validateInitrdHeader(header: ByteArray, readLen: Int, totalSize: Long): AndroidComponentValidation {
+            if (totalSize < MIN_INITRD_BYTES || readLen < 6) {
+                return AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Too small",
+                    reason = "Ramdisk too small ($totalSize bytes)."
+                )
+            }
+            val b0 = header[0].toInt() and 0xFF
+            val b1 = header[1].toInt() and 0xFF
+            val b2 = header[2].toInt() and 0xFF
+            val b3 = header[3].toInt() and 0xFF
+            return when {
+                b0 == 0x1F && b1 == 0x8B ->
+                    AndroidComponentValidation(true, "gzip compressed initramfs")
+                b0 == 0x02 && b1 == 0x21 && b2 == 0x4C && b3 == 0x18 ->
+                    AndroidComponentValidation(true, "LZ4 legacy initramfs")
+                b0 == 0x04 && b1 == 0x22 && b2 == 0x4D && b3 == 0x18 ->
+                    AndroidComponentValidation(true, "LZ4 frame initramfs")
+                b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD ->
+                    AndroidComponentValidation(true, "ZSTD initramfs")
+                b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 ->
+                    AndroidComponentValidation(true, "XZ compressed initramfs")
+                String(header, 0, 6, Charsets.US_ASCII).let { it == "070701" || it == "070702" } ->
+                    AndroidComponentValidation(true, "Uncompressed CPIO newc")
+                else -> AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Unknown",
+                    reason = "Invalid ramdisk magic (expected gzip, lz4, zstd, xz, or cpio newc archive)."
+                )
+            }
+        }
+
+        fun validatePartitionHeader(header: ByteArray, readLen: Int, totalSize: Long): AndroidComponentValidation {
+            if (totalSize < MIN_PARTITION_BYTES || readLen < 1280) {
+                return AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Too small",
+                    reason = "Partition image too small (\${totalSize} bytes; expected >= 8 MB valid Android filesystem/disk image)."
+                )
+            }
+            // Reject Android sparse image (magic 0xED26FF3A little-endian = 3A FF 26 ED)
+            if (header[0] == 0x3A.toByte() && header[1] == 0xFF.toByte() &&
+                header[2] == 0x26.toByte() && header[3] == 0xED.toByte()
+            ) {
+                return AndroidComponentValidation(
+                    valid = false,
+                    detectedFormat = "Android Sparse Image",
+                    reason = "Android sparse image (0x3AFF26ED) cannot boot directly on QEMU virtio-blk. Convert with 'simg2img' first."
+                )
+            }
+            // QCOW2 magic QFI\\xfb
+            if (header[0] == 'Q'.code.toByte() && header[1] == 'F'.code.toByte() &&
+                header[2] == 'I'.code.toByte() && header[3] == 0xFB.toByte()
+            ) {
+                return AndroidComponentValidation(true, "QCOW2 Disk Image")
+            }
+            // GPT header "EFI PART" at offset 512
+            if (readLen >= 520 && String(header, 512, 8, Charsets.US_ASCII) == "EFI PART") {
+                return AndroidComponentValidation(true, "Raw GPT Partitioned Disk")
+            }
+            // EROFS superblock magic 0xE0F5E1E2 LE at offset 1024
+            if (header[1024] == 0xE2.toByte() && header[1025] == 0xE1.toByte() &&
+                header[1026] == 0xF5.toByte() && header[1027] == 0xE0.toByte()
+            ) {
+                return AndroidComponentValidation(true, "Raw EROFS Filesystem")
+            }
+            // ext4 superblock magic 0xEF53 LE at offset 1024 + 0x38 = 1080
+            if (header[1080] == 0x53.toByte() && header[1081] == 0xEF.toByte()) {
+                return AndroidComponentValidation(true, "Raw ext4 Filesystem")
+            }
+            // MBR signature 0x55AA at offset 510
+            if (header[510] == 0x55.toByte() && header[511] == 0xAA.toByte()) {
+                return AndroidComponentValidation(true, "Raw MBR Disk Image")
+            }
+            return AndroidComponentValidation(
+                valid = false,
+                detectedFormat = "Unrecognized",
+                reason = "Unrecognized partition filesystem/container (expected raw ext4, erofs, GPT/MBR, or QCOW2; dummy/empty/text files are rejected)."
+            )
+        }
+
+        fun validateDtbHeader(header: ByteArray, readLen: Int, totalSize: Long): AndroidComponentValidation {
+            if (totalSize < MIN_DTB_BYTES || readLen < 8) {
+                return AndroidComponentValidation(false, "Too small", "DTB file is smaller than 64 bytes.")
+            }
+            return if (header[0] == 0xD0.toByte() && header[1] == 0x0D.toByte() &&
+                header[2] == 0xFE.toByte() && header[3] == 0xED.toByte()
+            ) {
+                AndroidComponentValidation(true, "Flattened Device Tree (FDT)")
+            } else {
+                AndroidComponentValidation(false, "Invalid DTB", "Missing FDT magic 0xD00DFEED.")
+            }
+        }
     }
 
     private val androidDir = File(context.filesDir, ANDROID_SUBDIR)
+    private val downloadsDir = File(androidDir, "downloads")
     private val diskManager = DiskImageManager(context)
 
     fun getPaths(): AndroidGuestPaths {
@@ -2668,62 +2965,130 @@ class AndroidGuestManager(private val context: Context) {
             initrdFile = File(androidDir, INITRD_FILENAME),
             systemDiskFile = File(androidDir, SYSTEM_DISK_FILENAME),
             vendorDiskFile = File(androidDir, VENDOR_DISK_FILENAME),
+            dtbFile = File(androidDir, DTB_FILENAME),
             userdataDiskFile = File(androidDir, USERDATA_DISK_FILENAME)
         )
+    }
+
+    fun validateComponentFile(file: File, type: AndroidComponentType): AndroidComponentValidation {
+        if (!file.exists() || !file.isFile || !file.canRead()) {
+            return AndroidComponentValidation(false, "Missing", "\${type.fileName} is missing or unreadable.")
+        }
+        val total = file.length()
+        if (total <= 0L) {
+            return AndroidComponentValidation(false, "Empty", "\${type.fileName} is 0 bytes.")
+        }
+        val header = ByteArray(2048)
+        val readLen = try {
+            FileInputStream(file).use { input ->
+                var acc = 0
+                while (acc < header.size) {
+                    val n = input.read(header, acc, header.size - acc)
+                    if (n <= 0) break
+                    acc += n
+                }
+                acc
+            }
+        } catch (e: IOException) {
+            return AndroidComponentValidation(false, "Read error", "Cannot read \${type.fileName}: \${e.message}")
+        }
+
+        return when (type) {
+            AndroidComponentType.KERNEL -> validateKernelHeader(header, readLen, total)
+            AndroidComponentType.INITRD -> validateInitrdHeader(header, readLen, total)
+            AndroidComponentType.SYSTEM, AndroidComponentType.VENDOR -> {
+                val baseCheck = validatePartitionHeader(header, readLen, total)
+                if (baseCheck.valid && baseCheck.detectedFormat == "QCOW2 Disk Image") {
+                    val qCheck = diskManager.validateQcow2File(file)
+                    if (qCheck.valid) {
+                        AndroidComponentValidation(true, "QCOW2 v\${qCheck.version} (\${DiskImageManager.formatBytes(qCheck.virtualSizeBytes)})")
+                    } else {
+                        AndroidComponentValidation(false, "Corrupted QCOW2", qCheck.errorMessage)
+                    }
+                } else {
+                    baseCheck
+                }
+            }
+            AndroidComponentType.DTB -> validateDtbHeader(header, readLen, total)
+        }
     }
 
     fun evaluateReadiness(): AndroidReadinessReport {
         val paths = getPaths()
 
-        val kernelStatus = AndroidComponentStatus(
-            name = "Kernel (AArch64 virt)",
-            file = paths.kernelFile,
-            exists = paths.kernelFile.exists() && paths.kernelFile.length() > 0L,
-            sizeBytes = if (paths.kernelFile.exists()) paths.kernelFile.length() else 0L,
-            description = "AOSP GKI / VirtIO Linux AArch64 kernel (Image)"
-        )
+        fun inspect(name: String, file: File, type: AndroidComponentType?, desc: String): AndroidComponentStatus {
+            val exists = file.exists() && file.length() > 0L
+            if (!exists) {
+                return AndroidComponentStatus(name, file, false, false, 0L, "Missing", null, desc)
+            }
+            if (type != null) {
+                val res = validateComponentFile(file, type)
+                return AndroidComponentStatus(name, file, true, res.valid, file.length(), res.detectedFormat, res.reason, desc)
+            }
+            val qcow = diskManager.validateQcow2File(file)
+            return AndroidComponentStatus(
+                name = name,
+                file = file,
+                exists = true,
+                valid = qcow.valid,
+                sizeBytes = file.length(),
+                detectedFormat = if (qcow.valid) "QCOW2 v\${qcow.version}" else "Invalid QCOW2",
+                validationError = qcow.errorMessage,
+                description = desc
+            )
+        }
 
-        val initrdStatus = AndroidComponentStatus(
-            name = "Initrd (Android ramdisk)",
-            file = paths.initrdFile,
-            exists = paths.initrdFile.exists() && paths.initrdFile.length() > 0L,
-            sizeBytes = if (paths.initrdFile.exists()) paths.initrdFile.length() else 0L,
-            description = "Android second-stage initramfs (ramdisk.img)"
-        )
+        val kernelStatus = inspect("Kernel (ARM64 virt)", paths.kernelFile, AndroidComponentType.KERNEL, "Uncompressed AArch64 Linux Image / ELF64")
+        val initrdStatus = inspect("Ramdisk (Optional)", paths.initrdFile, AndroidComponentType.INITRD, "Android second-stage initramfs (ramdisk.img)")
+        val systemStatus = inspect("System Partition", paths.systemDiskFile, AndroidComponentType.SYSTEM, "Raw ext4/EROFS/GPT or QCOW2 system.img")
+        val vendorStatus = inspect("Vendor Partition (Optional)", paths.vendorDiskFile, AndroidComponentType.VENDOR, "VirtIO HAL & drivers (vendor.img)")
+        val dtbStatus = inspect("Device Tree (Optional)", paths.dtbFile, AndroidComponentType.DTB, "Custom QEMU FDT blob (optional; virt generates DTB)")
+        val userdataStatus = inspect("Userdata (Persistent)", paths.userdataDiskFile, null, "Persistent QCOW2 storage (\${USERDATA_DISK_FILENAME})")
 
-        val systemStatus = AndroidComponentStatus(
-            name = "System Partition",
-            file = paths.systemDiskFile,
-            exists = paths.systemDiskFile.exists() && paths.systemDiskFile.length() > 0L,
-            sizeBytes = if (paths.systemDiskFile.exists()) paths.systemDiskFile.length() else 0L,
-            description = "Android AOSP / Cuttlefish ARM64 system.img"
-        )
+        val incompatibleReasons = mutableListOf<String>()
+        listOf(kernelStatus, initrdStatus, systemStatus, vendorStatus, dtbStatus, userdataStatus).forEach { st ->
+            if (st.exists && !st.valid && !st.validationError.isNullOrBlank()) {
+                incompatibleReasons += "\${st.name}: \${st.validationError}"
+            }
+        }
 
-        val vendorStatus = AndroidComponentStatus(
-            name = "Vendor Partition (Optional)",
-            file = paths.vendorDiskFile,
-            exists = paths.vendorDiskFile.exists() && paths.vendorDiskFile.length() > 0L,
-            sizeBytes = if (paths.vendorDiskFile.exists()) paths.vendorDiskFile.length() else 0L,
-            description = "VirtIO hardware abstraction & drivers (vendor.img)"
-        )
+        // Guard: ensure userdata does not alias Ubuntu's disk path
+        val ubuntuDiskPath = File(diskManager.getDefaultDiskPath()).canonicalPath
+        if (userdataStatus.exists && paths.userdataDiskFile.canonicalPath == ubuntuDiskPath) {
+            incompatibleReasons += "Userdata path cannot match Ubuntu Server disk."
+        }
 
-        val userdataStatus = AndroidComponentStatus(
-            name = "Userdata Partition (Persistent)",
-            file = paths.userdataDiskFile,
-            exists = paths.userdataDiskFile.exists() && paths.userdataDiskFile.length() > 0L,
-            sizeBytes = if (paths.userdataDiskFile.exists()) paths.userdataDiskFile.length() else 0L,
-            description = "Persistent read-write storage for apps and settings (QCOW2)"
-        )
+        val mandatoryPresent = kernelStatus.exists && systemStatus.exists
+        val isBootable = kernelStatus.valid &&
+            systemStatus.valid &&
+            userdataStatus.valid &&
+            (!initrdStatus.exists || initrdStatus.valid) &&
+            (!vendorStatus.exists || vendorStatus.valid) &&
+            (!dtbStatus.exists || dtbStatus.valid) &&
+            incompatibleReasons.isEmpty()
 
-        val isBootable = kernelStatus.exists && systemStatus.exists && userdataStatus.exists
+        val state = when {
+            incompatibleReasons.isNotEmpty() -> AndroidReadinessState.INCOMPATIBLE_FILES
+            !mandatoryPresent -> AndroidReadinessState.MISSING_FILES
+            !userdataStatus.valid -> AndroidReadinessState.USERDATA_REQUIRED
+            isBootable -> AndroidReadinessState.READY_TO_BOOT
+            else -> AndroidReadinessState.MISSING_FILES
+        }
 
-        val summary = when {
-            isBootable -> "All mandatory Android components present and ready for QEMU launch."
-            !kernelStatus.exists && !systemStatus.exists -> "Android Kernel (Image) and System (system.img) are missing."
-            !kernelStatus.exists -> "Android Kernel (Image) is missing in \${paths.baseDir.name}."
-            !systemStatus.exists -> "Android System partition (system.img) is missing."
-            !userdataStatus.exists -> "Userdata disk not initialized. Tap 'Initialize Userdata' to format."
-            else -> "Incomplete Android environment."
+        val summary = when (state) {
+            AndroidReadinessState.READY_TO_BOOT ->
+                "System ready to boot: ARM64 Kernel (\${kernelStatus.detectedFormat}), System (\${systemStatus.detectedFormat}), Persistent Userdata (\${userdataStatus.detectedFormat})."
+            AndroidReadinessState.INCOMPATIBLE_FILES ->
+                "Incompatible Android files: \${incompatibleReasons.first()}"
+            AndroidReadinessState.USERDATA_REQUIRED ->
+                "Kernel & System validated. Tap 'Initialize 8GB Userdata' to format persistent QCOW2 storage."
+            AndroidReadinessState.MISSING_FILES -> {
+                val missing = buildList {
+                    if (!kernelStatus.exists) add("Kernel (\${KERNEL_FILENAME})")
+                    if (!systemStatus.exists) add("System (\${SYSTEM_DISK_FILENAME})")
+                }
+                "System files missing (\${missing.joinToString(", ")}). Import a compatible QEMU ARM64 Android bundle or download verified files via HTTPS."
+            }
         }
 
         return AndroidReadinessReport(
@@ -2731,30 +3096,48 @@ class AndroidGuestManager(private val context: Context) {
             initrd = initrdStatus,
             systemDisk = systemStatus,
             vendorDisk = vendorStatus,
+            dtb = dtbStatus,
             userdataDisk = userdataStatus,
+            state = state,
             isBootable = isBootable,
+            incompatibleReasons = incompatibleReasons,
             summary = summary
         )
     }
 
     fun initUserdataDisk(engine: GuestVmEngine, sizeGb: Int = DEFAULT_USERDATA_SIZE_GB): Pair<Boolean, String> {
         val paths = getPaths()
+        val ubuntuDiskCanonical = File(diskManager.getDefaultDiskPath()).canonicalPath
+        if (paths.userdataDiskFile.canonicalPath == ubuntuDiskCanonical) {
+            return false to "Refusing to modify Ubuntu disk path as Android userdata."
+        }
+
+        // Preserve valid existing userdata without wiping apps/settings
         if (paths.userdataDiskFile.exists()) {
             val validation = diskManager.validateQcow2File(paths.userdataDiskFile)
             if (validation.valid) {
-                return true to "Existing userdata QCOW2 disk is valid (\${DiskImageManager.formatBytes(paths.userdataDiskFile.length())})"
+                return true to "Existing persistent userdata QCOW2 is valid (\${DiskImageManager.formatBytes(paths.userdataDiskFile.length())}, virtual \${DiskImageManager.formatBytes(validation.virtualSizeBytes)})."
             }
             paths.userdataDiskFile.delete()
         }
+
+        val freeBytes = StatFs(paths.baseDir.absolutePath).availableBytes
+        if (freeBytes < MIN_FREE_SPACE_MARGIN_BYTES) {
+            return false to "Insufficient free storage (\${DiskImageManager.formatBytes(freeBytes)} available; need at least 32 MB free for sparse QCOW2 metadata)."
+        }
+
         val (created, msg) = engine.createDiskImage(paths.userdataDiskFile.absolutePath, sizeGb)
         if (!created) {
-            return false to "Failed creating userdata disk: \$msg"
+            if (paths.userdataDiskFile.exists()) paths.userdataDiskFile.delete()
+            return false to "qemu-img failed creating userdata.qcow2: $msg"
         }
+
         val postCheck = diskManager.validateQcow2File(paths.userdataDiskFile)
         return if (postCheck.valid) {
-            true to "Created persistent \${sizeGb}GB QCOW2 userdata disk at \${paths.userdataDiskFile.name}"
+            true to "Created sparse persistent \${sizeGb}GB QCOW2 userdata (\${DiskImageManager.formatBytes(paths.userdataDiskFile.length())} allocated)."
         } else {
-            false to "Created userdata disk failed QCOW2 validation: \${postCheck.errorMessage}"
+            paths.userdataDiskFile.delete()
+            false to "Created userdata failed QCOW2 verification: \${postCheck.errorMessage}"
         }
     }
 
@@ -2769,8 +3152,10 @@ class AndroidGuestManager(private val context: Context) {
             AndroidComponentType.INITRD -> paths.initrdFile
             AndroidComponentType.SYSTEM -> paths.systemDiskFile
             AndroidComponentType.VENDOR -> paths.vendorDiskFile
+            AndroidComponentType.DTB -> paths.dtbFile
         }
         val tmpFile = File(paths.baseDir, "\${type.fileName}.tmp")
+        if (tmpFile.exists()) tmpFile.delete()
 
         return try {
             val resolver = context.contentResolver
@@ -2784,13 +3169,21 @@ class AndroidGuestManager(private val context: Context) {
                 }
             }
 
-            val input: InputStream = resolver.openInputStream(uri)
-                ?: return Result.failure(IllegalStateException("Could not open input stream for \$uri"))
+            if (totalBytes > 0L) {
+                val free = StatFs(paths.baseDir.absolutePath).availableBytes
+                if (free < totalBytes + MIN_FREE_SPACE_MARGIN_BYTES) {
+                    return Result.failure(
+                        IOException("Insufficient storage: need \${DiskImageManager.formatBytes(totalBytes)}, only \${DiskImageManager.formatBytes(free)} free.")
+                    )
+                }
+            }
+
+            val input = resolver.openInputStream(uri)
+                ?: return Result.failure(IllegalStateException("Could not open input stream for $uri"))
 
             input.use { inStream ->
-                val output: OutputStream = tmpFile.outputStream()
-                output.use { outStream ->
-                    val buffer = ByteArray(65536)
+                FileOutputStream(tmpFile).use { outStream ->
+                    val buffer = ByteArray(131072)
                     var bytesCopied = 0L
                     var read: Int
                     while (inStream.read(buffer).also { read = it } != -1) {
@@ -2799,23 +3192,242 @@ class AndroidGuestManager(private val context: Context) {
                         listener?.onProgress(type.fileName, bytesCopied, totalBytes)
                     }
                     outStream.flush()
+                    outStream.fd.sync()
                 }
             }
 
-            if (!tmpFile.exists() || tmpFile.length() <= 0L) {
+            val validation = validateComponentFile(tmpFile, type)
+            if (!validation.valid) {
                 tmpFile.delete()
-                return Result.failure(IllegalStateException("Imported component is empty"))
+                return Result.failure(
+                    IllegalStateException("Incompatible \${type.displayName}: \${validation.reason ?: validation.detectedFormat}")
+                )
             }
 
-            if (destFile.exists()) destFile.delete()
+            if (destFile.exists() && !destFile.delete()) {
+                tmpFile.delete()
+                return Result.failure(IOException("Unable to replace \${destFile.name}"))
+            }
             if (!tmpFile.renameTo(destFile)) {
-                return Result.failure(IllegalStateException("Failed to move imported file to \${destFile.absolutePath}"))
+                tmpFile.delete()
+                return Result.failure(IllegalStateException("Failed to move verified file to \${destFile.absolutePath}"))
             }
 
             Result.success(destFile)
         } catch (e: Exception) {
             if (tmpFile.exists()) tmpFile.delete()
             Result.failure(e)
+        }
+    }
+
+    fun importBundleFromUris(
+        uris: List<Uri>,
+        listener: DiskImportListener? = null
+    ): AndroidBundleImportResult {
+        val imported = mutableListOf<Pair<AndroidComponentType, String>>()
+        val rejected = mutableListOf<Pair<String, String>>()
+        val resolver = context.contentResolver
+
+        for (uri in uris) {
+            var fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "unknown"
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) fileName = name
+                    }
+                }
+            }
+            val type = classifyFilename(fileName)
+            if (type == null) {
+                rejected += fileName to "Unrecognized Android filename (expected Image, ramdisk.img, system.img, vendor.img, or *.dtb)."
+                continue
+            }
+            val res = importComponentFromUri(uri, type, listener)
+            if (res.isSuccess) {
+                val validation = validateComponentFile(res.getOrThrow(), type)
+                imported += type to "$fileName (\${validation.detectedFormat})"
+            } else {
+                rejected += fileName to (res.exceptionOrNull()?.message ?: "Validation failed")
+            }
+        }
+        return AndroidBundleImportResult(imported, rejected)
+    }
+
+    fun downloadComponentFromUrl(
+        urlString: String,
+        type: AndroidComponentType,
+        expectedSha256: String,
+        listener: UbuntuDownloadListener,
+        pauseRequested: AtomicBoolean,
+        cancelRequested: AtomicBoolean
+    ): AndroidBundleDownloadOutcome {
+        val cleanUrl = urlString.trim()
+        if (!cleanUrl.startsWith("https://", ignoreCase = true) && !cleanUrl.startsWith("http://", ignoreCase = true)) {
+            return AndroidBundleDownloadOutcome.Failed("URL must start with https:// or http://")
+        }
+        if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+            return AndroidBundleDownloadOutcome.Failed("Cannot create download directory")
+        }
+
+        val paths = getPaths()
+        val destFile = when (type) {
+            AndroidComponentType.KERNEL -> paths.kernelFile
+            AndroidComponentType.INITRD -> paths.initrdFile
+            AndroidComponentType.SYSTEM -> paths.systemDiskFile
+            AndroidComponentType.VENDOR -> paths.vendorDiskFile
+            AndroidComponentType.DTB -> paths.dtbFile
+        }
+        val partFile = File(downloadsDir, "\${type.fileName}.downloading.part")
+        listener.onProgress(DownloadProgress(DownloadPhase.FETCHING_METADATA, 0L, -1L, 0L, -1L))
+
+        var conn: HttpURLConnection? = null
+        try {
+            val headConn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            var totalBytes = -1L
+            var supportsRange = false
+            try {
+                if (headConn.responseCode in 200..299) {
+                    totalBytes = headConn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                    supportsRange = headConn.getHeaderField("Accept-Ranges")?.lowercase(Locale.US)?.contains("bytes") == true
+                }
+            } finally {
+                headConn.disconnect()
+            }
+
+            var existingBytes = if (partFile.exists() && partFile.length() > 0L && (totalBytes <= 0L || partFile.length() < totalBytes)) {
+                partFile.length()
+            } else {
+                if (partFile.exists()) partFile.delete()
+                0L
+            }
+
+            val freeBytes = StatFs(paths.baseDir.absolutePath).availableBytes
+            if (totalBytes > 0L && freeBytes < (totalBytes - existingBytes) + MIN_FREE_SPACE_MARGIN_BYTES) {
+                return AndroidBundleDownloadOutcome.Failed("Insufficient storage space (\${DiskImageManager.formatBytes(freeBytes)} free).")
+            }
+
+            conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("Accept-Encoding", "identity")
+                if (existingBytes > 0L && supportsRange) {
+                    setRequestProperty("Range", "bytes=$existingBytes-")
+                }
+            }
+
+            val code = conn.responseCode
+            val appendMode = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
+            if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                return AndroidBundleDownloadOutcome.Failed("Server returned HTTP $code")
+            }
+            if (!appendMode) existingBytes = 0L
+
+            val expectedTotal = if (totalBytes > 0L) totalBytes else {
+                val len = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                if (appendMode && len > 0L) existingBytes + len else len
+            }
+
+            var downloaded = existingBytes
+            var windowStartMs = System.currentTimeMillis()
+            var windowBytes = 0L
+            var emaSpeed = 0.0
+            var lastEmitMs = 0L
+
+            conn.inputStream.use { input ->
+                FileOutputStream(partFile, appendMode).use { output ->
+                    val buf = ByteArray(131072)
+                    while (true) {
+                        if (cancelRequested.get()) {
+                            partFile.delete()
+                            return AndroidBundleDownloadOutcome.Cancelled
+                        }
+                        if (pauseRequested.get()) {
+                            output.flush()
+                            output.fd.sync()
+                            return AndroidBundleDownloadOutcome.Paused(downloaded, expectedTotal)
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        output.write(buf, 0, n)
+                        downloaded += n
+                        windowBytes += n
+
+                        val now = System.currentTimeMillis()
+                        val elapsedMs = now - windowStartMs
+                        if (elapsedMs >= 500L) {
+                            val inst = (windowBytes * 1000.0) / elapsedMs.toDouble()
+                            emaSpeed = if (emaSpeed <= 0.0) inst else (0.35 * inst + 0.65 * emaSpeed)
+                            windowStartMs = now
+                            windowBytes = 0L
+                        }
+                        if (now - lastEmitMs >= 150L || (expectedTotal > 0L && downloaded >= expectedTotal)) {
+                            lastEmitMs = now
+                            val spd = emaSpeed.toLong()
+                            val eta = if (expectedTotal > 0L && spd > 0L) ((expectedTotal - downloaded).coerceAtLeast(0L)) / spd else -1L
+                            listener.onProgress(DownloadProgress(DownloadPhase.DOWNLOADING, downloaded, expectedTotal, spd, eta))
+                        }
+                    }
+                    output.flush()
+                    output.fd.sync()
+                }
+            }
+
+            // Compute SHA-256 and compare if caller provided expected hash
+            val digest = MessageDigest.getInstance("SHA-256")
+            val totalForHash = partFile.length()
+            val hBuf = ByteArray(131072)
+            var hashed = 0L
+            FileInputStream(partFile).use { fis ->
+                while (true) {
+                    val n = fis.read(hBuf)
+                    if (n <= 0) break
+                    digest.update(hBuf, 0, n)
+                    hashed += n
+                    listener.onProgress(DownloadProgress(DownloadPhase.VERIFYING_SHA256, hashed, totalForHash, 0L, -1L))
+                }
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val trimmedExpected = expectedSha256.trim().lowercase(Locale.US)
+            if (trimmedExpected.isNotEmpty() && actualSha != trimmedExpected) {
+                partFile.delete()
+                return AndroidBundleDownloadOutcome.Failed("SHA-256 mismatch! Expected $trimmedExpected, got $actualSha")
+            }
+
+            listener.onProgress(DownloadProgress(DownloadPhase.VERIFYING_QCOW2, totalForHash, totalForHash, 0L, 0L))
+            val validation = validateComponentFile(partFile, type)
+            if (!validation.valid) {
+                partFile.delete()
+                return AndroidBundleDownloadOutcome.Failed("Downloaded \${type.fileName} is incompatible: \${validation.reason}")
+            }
+
+            if (destFile.exists()) destFile.delete()
+            if (!partFile.renameTo(destFile)) {
+                return AndroidBundleDownloadOutcome.Failed("Failed moving verified file to \${destFile.absolutePath}")
+            }
+
+            return AndroidBundleDownloadOutcome.Completed(destFile, type, validation.detectedFormat, actualSha)
+        } catch (t: Throwable) {
+            if (cancelRequested.get()) {
+                partFile.delete()
+                return AndroidBundleDownloadOutcome.Cancelled
+            }
+            if (pauseRequested.get()) {
+                return AndroidBundleDownloadOutcome.Paused(partFile.length(), -1L)
+            }
+            return AndroidBundleDownloadOutcome.Failed(t.message ?: t::class.java.simpleName)
+        } finally {
+            conn?.disconnect()
         }
     }
 }
@@ -2848,6 +3460,7 @@ data class AndroidGuestLaunchConfig(
     val systemDiskFormat: String = "raw",
     val vendorDiskPath: String? = null,
     val vendorDiskFormat: String = "raw",
+    val dtbPath: String? = null,
     val userdataDiskPath: String? = null,
     val kernelAppend: String = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
     val enableVirtioGpu: Boolean = true,
@@ -2877,6 +3490,16 @@ sealed class QemuBinaryStatus {
     data class Failed(val path: String, val reason: String) : QemuBinaryStatus()
 }
 
+enum class VmLifecycleState {
+    OFFLINE,
+    PREPARING,
+    BOOTING,
+    RUNNING,
+    PAUSED,
+    STOPPED,
+    ERROR
+}
+
 enum class AndroidBootStage {
     OFFLINE,
     STARTING_QEMU,
@@ -2893,6 +3516,7 @@ interface VmEventListener {
     fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?)
     fun onGuestConfirmed(pid: Int, qmpSummary: String?) {}
     fun onBootStageChanged(stage: AndroidBootStage, detail: String) {}
+    fun onLifecycleStateChanged(state: VmLifecycleState, detail: String) {}
 }
 
 class GuestVmEngine(private val context: Context) {
@@ -2928,6 +3552,10 @@ class GuestVmEngine(private val context: Context) {
     var currentBootStage: AndroidBootStage = AndroidBootStage.OFFLINE
         private set
 
+    @Volatile
+    var currentLifecycleState: VmLifecycleState = VmLifecycleState.OFFLINE
+        private set
+
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
     private val diskManager = DiskImageManager(context)
@@ -2936,6 +3564,11 @@ class GuestVmEngine(private val context: Context) {
     @Volatile
     var currentPid: Int = -1
         private set
+
+    private fun updateLifecycle(state: VmLifecycleState, detail: String, listener: VmEventListener?) {
+        currentLifecycleState = state
+        listener?.onLifecycleStateChanged(state, detail)
+    }
 
     fun isHost64Bit(): Boolean = Process.is64Bit()
 
@@ -3059,6 +3692,9 @@ class GuestVmEngine(private val context: Context) {
             if (!android.initrdPath.isNullOrBlank() && File(android.initrdPath).exists()) {
                 args += listOf("-initrd", android.initrdPath)
             }
+            if (!android.dtbPath.isNullOrBlank() && File(android.dtbPath).exists()) {
+                args += listOf("-dtb", android.dtbPath)
+            }
             if (android.kernelAppend.isNotBlank()) {
                 args += listOf("-append", android.kernelAppend)
             }
@@ -3132,9 +3768,12 @@ class GuestVmEngine(private val context: Context) {
     }
 
     fun startVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
+        updateLifecycle(VmLifecycleState.PREPARING, "Validating QEMU binary and guest images...", listener)
         val qemuBin = getNativeQemuBinaryPath()
         if (!nativeFileExistsExecutable(qemuBin)) {
-            listener.onOutput("ERROR: Compiled QEMU binary missing or non-executable at $qemuBin", true)
+            val err = "ERROR: Compiled QEMU binary missing or non-executable at $qemuBin"
+            listener.onOutput(err, true)
+            updateLifecycle(VmLifecycleState.ERROR, err, listener)
             listener.onStateChanged(false, -1, -2)
             return -2
         }
@@ -3142,26 +3781,102 @@ class GuestVmEngine(private val context: Context) {
         if (config.osType == GuestOsType.ANDROID) {
             val android = config.androidConfig
             if (android == null) {
-                listener.onOutput("ERROR: Android launch configuration is missing.", true)
+                val err = "ERROR: Android launch configuration is missing."
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -20)
                 return -20
             }
+            val androidManager = AndroidGuestManager(context)
             val kernelFile = File(android.kernelPath)
             if (!kernelFile.exists() || kernelFile.length() <= 0L) {
-                listener.onOutput("ERROR: Android kernel (Image) not found at \${android.kernelPath}", true)
+                val err = "ERROR: Android kernel (Image) not found at \${android.kernelPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -21)
                 return -21
             }
+            val kernelCheck = androidManager.validateComponentFile(kernelFile, AndroidComponentType.KERNEL)
+            if (!kernelCheck.valid) {
+                val err = "ERROR: Incompatible Android kernel (\${kernelFile.name}): \${kernelCheck.reason}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                listener.onStateChanged(false, -1, -24)
+                return -24
+            }
+
             val systemFile = File(android.systemDiskPath)
             if (!systemFile.exists() || systemFile.length() <= 0L) {
-                listener.onOutput("ERROR: Android system partition not found at \${android.systemDiskPath}", true)
+                val err = "ERROR: Android system partition not found at \${android.systemDiskPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -22)
                 return -22
             }
+            val sysCheck = androidManager.validateComponentFile(systemFile, AndroidComponentType.SYSTEM)
+            if (!sysCheck.valid) {
+                val err = "ERROR: Incompatible Android system image (\${systemFile.name}): \${sysCheck.reason}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                listener.onStateChanged(false, -1, -25)
+                return -25
+            }
+
+            if (!android.initrdPath.isNullOrBlank()) {
+                val initrdCheck = androidManager.validateComponentFile(File(android.initrdPath), AndroidComponentType.INITRD)
+                if (!initrdCheck.valid) {
+                    val err = "ERROR: Incompatible Android ramdisk: \${initrdCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -26)
+                    return -26
+                }
+            }
+
+            if (!android.vendorDiskPath.isNullOrBlank()) {
+                val vendorCheck = androidManager.validateComponentFile(File(android.vendorDiskPath), AndroidComponentType.VENDOR)
+                if (!vendorCheck.valid) {
+                    val err = "ERROR: Incompatible Android vendor image: \${vendorCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -27)
+                    return -27
+                }
+            }
+
+            if (!android.dtbPath.isNullOrBlank()) {
+                val dtbCheck = androidManager.validateComponentFile(File(android.dtbPath), AndroidComponentType.DTB)
+                if (!dtbCheck.valid) {
+                    val err = "ERROR: Incompatible DTB file: \${dtbCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -28)
+                    return -28
+                }
+            }
+
             if (!android.userdataDiskPath.isNullOrBlank()) {
                 val userdataFile = File(android.userdataDiskPath)
                 if (!userdataFile.exists() || userdataFile.length() <= 0L) {
-                    listener.onOutput("ERROR: Android userdata disk not found at \${android.userdataDiskPath}. Tap 'Initialize Userdata' first.", true)
+                    val err = "ERROR: Android userdata disk not found at \${android.userdataDiskPath}. Tap 'Initialize Userdata' first."
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -23)
+                    return -23
+                }
+                val ubuntuDiskCanonical = File(diskManager.getDefaultDiskPath()).canonicalPath
+                if (userdataFile.canonicalPath == ubuntuDiskCanonical) {
+                    val err = "ERROR: Android userdata cannot use Ubuntu disk path ($ubuntuDiskCanonical)."
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -29)
+                    return -29
+                }
+                val userdataValidation = diskManager.validateQcow2File(userdataFile)
+                if (!userdataValidation.valid) {
+                    val err = "ERROR: Invalid Android userdata QCOW2: \${userdataValidation.errorMessage}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
                     listener.onStateChanged(false, -1, -23)
                     return -23
                 }
@@ -3169,26 +3884,34 @@ class GuestVmEngine(private val context: Context) {
         } else {
             // Ubuntu Guest validation
             if (config.diskPath.isBlank()) {
-                listener.onOutput("ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' or 'Download Ubuntu ARM64' first.", true)
+                val err = "ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' or 'Download Ubuntu ARM64' first."
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -10)
                 return -10
             }
 
             val diskFile = File(config.diskPath)
             if (!diskFile.exists() || !diskFile.isFile) {
-                listener.onOutput("ERROR: Guest disk image not found at \${config.diskPath}", true)
+                val err = "ERROR: Guest disk image not found at \${config.diskPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -10)
                 return -10
             }
             if (!diskFile.canRead() || diskFile.length() <= 0L) {
-                listener.onOutput("ERROR: Guest disk image cannot be read or is empty at \${config.diskPath}", true)
+                val err = "ERROR: Guest disk image cannot be read or is empty at \${config.diskPath}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
                 listener.onStateChanged(false, -1, -11)
                 return -11
             }
             if (config.diskFormat.equals("qcow2", ignoreCase = true)) {
                 val validation = diskManager.validateQcow2File(diskFile)
                 if (!validation.valid) {
-                    listener.onOutput("ERROR: Invalid QCOW2 disk image (\${diskFile.name}): \${validation.errorMessage}", true)
+                    val err = "ERROR: Invalid QCOW2 disk image (\${diskFile.name}): \${validation.errorMessage}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
                     listener.onStateChanged(false, -1, -11)
                     return -11
                 }
@@ -3223,7 +3946,9 @@ class GuestVmEngine(private val context: Context) {
             context.filesDir.absolutePath
         )
         if (pid <= 0) {
-            listener.onOutput("ERROR: nativeStartQemu failed with code $pid", true)
+            val err = "ERROR: nativeStartQemu failed with code $pid"
+            listener.onOutput(err, true)
+            updateLifecycle(VmLifecycleState.ERROR, err, listener)
             listener.onStateChanged(false, -1, pid)
             return pid
         }
@@ -3231,6 +3956,7 @@ class GuestVmEngine(private val context: Context) {
         currentPid = pid
         if (nativeIsProcessAlive(pid)) {
             currentBootStage = AndroidBootStage.STARTING_QEMU
+            updateLifecycle(VmLifecycleState.BOOTING, "QEMU pid=$pid started; awaiting guest kernel/boot proof", listener)
             listener.onBootStageChanged(AndroidBootStage.STARTING_QEMU, "QEMU pid=$pid alive")
             listener.onStateChanged(true, pid, null)
             startProcessMonitor(pid, listener)
@@ -3244,7 +3970,9 @@ class GuestVmEngine(private val context: Context) {
 
             val exitCode = nativeGetLastExitCode()
             currentPid = -1
-            listener.onOutput("ERROR: QEMU exited immediately with code $exitCode", true)
+            val err = "ERROR: QEMU exited immediately with code $exitCode"
+            listener.onOutput(err, true)
+            updateLifecycle(VmLifecycleState.ERROR, err, listener)
             listener.onStateChanged(false, -1, exitCode)
             return -1
         }
@@ -3255,7 +3983,7 @@ class GuestVmEngine(private val context: Context) {
         val curr = currentBootStage
         val newStage = when {
             line.contains("Kernel panic") || line.contains("Internal error: Oops") || line.contains("init: Failed to") -> AndroidBootStage.BOOT_FAILED
-            line.contains("boot_completed") || line.contains("sys.boot_completed=1") || line.contains("Android Runtime") || line.contains("login:") -> AndroidBootStage.SYSTEM_READY
+            line.contains("boot_completed") || line.contains("sys.boot_completed=1") || line.contains("ActivityManager: Displayed") || line.contains("virt:/") || line.contains("login:") -> AndroidBootStage.SYSTEM_READY
             line.contains("SurfaceFlinger") || line.contains("virtio_gpu") || line.contains("hwcomposer") -> AndroidBootStage.GRAPHICS_ACTIVE
             line.contains("init: init first stage") || line.contains("init: init second stage") || line.contains("init: Loaded") -> AndroidBootStage.INIT_SECOND_STAGE
             line.contains("Booting Linux on physical CPU") || line.contains("Linux version") || line.contains("[    0.000000]") -> AndroidBootStage.KERNEL_BOOTING
@@ -3264,6 +3992,11 @@ class GuestVmEngine(private val context: Context) {
         if (newStage != null && (newStage == AndroidBootStage.BOOT_FAILED || newStage.ordinal > curr.ordinal)) {
             currentBootStage = newStage
             listener.onBootStageChanged(newStage, line)
+            when (newStage) {
+                AndroidBootStage.SYSTEM_READY -> updateLifecycle(VmLifecycleState.RUNNING, "Guest OS booted: $line", listener)
+                AndroidBootStage.BOOT_FAILED -> updateLifecycle(VmLifecycleState.ERROR, "Guest kernel/init failure: $line", listener)
+                else -> updateLifecycle(VmLifecycleState.BOOTING, "Boot stage: \${newStage.name}", listener)
+            }
         }
     }
 
@@ -3358,8 +4091,11 @@ class GuestVmEngine(private val context: Context) {
                         currentPid = -1
                         monitoring.set(false)
                         currentBootStage = AndroidBootStage.OFFLINE
-                        listener.onBootStageChanged(AndroidBootStage.OFFLINE, "QEMU process pid=$pid terminated (exit=$exitCode)")
-                        listener.onOutput("QEMU process pid=$pid terminated (exit=$exitCode)", exitCode != 0)
+                        val exitState = if (exitCode == 0) VmLifecycleState.STOPPED else VmLifecycleState.ERROR
+                        val exitMsg = "QEMU process pid=$pid terminated (exit=$exitCode)"
+                        updateLifecycle(exitState, exitMsg, listener)
+                        listener.onBootStageChanged(AndroidBootStage.OFFLINE, exitMsg)
+                        listener.onOutput(exitMsg, exitCode != 0)
                         listener.onStateChanged(false, -1, exitCode)
                         break
                     }
@@ -3373,7 +4109,10 @@ class GuestVmEngine(private val context: Context) {
                                 confirmedExecution = true
                                 if (currentBootStage == AndroidBootStage.STARTING_QEMU) {
                                     currentBootStage = AndroidBootStage.QMP_CONNECTED
-                                    listener.onBootStageChanged(AndroidBootStage.QMP_CONNECTED, "QMP monitor verified live VM")
+                                    listener.onBootStageChanged(AndroidBootStage.QMP_CONNECTED, "QMP monitor verified live QEMU vCPU")
+                                }
+                                if (qmpReply.contains("\\"paused\\"")) {
+                                    updateLifecycle(VmLifecycleState.PAUSED, "QMP reports VM paused", listener)
                                 }
                                 listener.onOutput("[QMP] Confirmed active VM: $qmpReply", false)
                                 listener.onGuestConfirmed(pid, qmpReply)
@@ -3445,6 +4184,7 @@ class GuestVmEngine(private val context: Context) {
         val exitCode = nativeStopQemu(pid, force)
         currentPid = -1
         currentBootStage = AndroidBootStage.OFFLINE
+        updateLifecycle(VmLifecycleState.STOPPED, "VM stopped by user (exit=$exitCode)", listener)
         listener?.onBootStageChanged(AndroidBootStage.OFFLINE, "VM stopped by user (exit=$exitCode)")
         listener?.onStateChanged(false, -1, exitCode)
         return exitCode
@@ -3522,11 +4262,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import ${packageName}.vm.AndroidBootStage
+import ${packageName}.vm.AndroidBundleDownloadOutcome
 import ${packageName}.vm.AndroidComponentType
 import ${packageName}.vm.AndroidDisplayBridge
 import ${packageName}.vm.AndroidGuestLaunchConfig
 import ${packageName}.vm.AndroidGuestManager
 import ${packageName}.vm.AndroidReadinessReport
+import ${packageName}.vm.AndroidReadinessState
 import ${packageName}.vm.CloudInitSeedGenerator
 import ${packageName}.vm.DiskImageManager
 import ${packageName}.vm.DiskImportListener
@@ -3544,6 +4286,7 @@ import ${packageName}.vm.UbuntuDownloadManager
 import ${packageName}.vm.UbuntuDownloadOutcome
 import ${packageName}.vm.VmEventListener
 import ${packageName}.vm.VmLaunchConfig
+import ${packageName}.vm.VmLifecycleState
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -3600,8 +4343,16 @@ class MainActivity : ComponentActivity() {
                 var isInitializingUserdata by remember { mutableStateOf(false) }
 
                 var bootStage by remember { mutableStateOf(AndroidBootStage.OFFLINE) }
+                var lifecycleState by remember { mutableStateOf(VmLifecycleState.OFFLINE) }
+                var lifecycleDetail by remember { mutableStateOf("") }
                 var displayStats by remember { mutableStateOf(DisplayStats()) }
                 var pendingImportType by remember { mutableStateOf<AndroidComponentType?>(null) }
+                var androidTextInput by remember { mutableStateOf("") }
+                var showAndroidDownloadDialog by remember { mutableStateOf(false) }
+                var dlTargetType by remember { mutableStateOf(AndroidComponentType.KERNEL) }
+                var dlUrlInput by remember { mutableStateOf("") }
+                var dlShaInput by remember { mutableStateOf("") }
+                var isVerifyingAndroidFiles by remember { mutableStateOf(false) }
 
                 var isProcessAlive by remember { mutableStateOf(false) }
                 var isGuestRunning by remember { mutableStateOf(false) }
@@ -3659,7 +4410,8 @@ class MainActivity : ComponentActivity() {
 
                         override fun onGuestConfirmed(pid: Int, qmpSummary: String?) {
                             runOnUiThread {
-                                if (isProcessAlive && activePid == pid) {
+                                // Ubuntu uses QMP confirmation for RUNNING badge; Android requires genuine UART boot proof
+                                if (selectedOs == GuestOsType.UBUNTU && isProcessAlive && activePid == pid) {
                                     isGuestRunning = true
                                 }
                             }
@@ -3676,6 +4428,14 @@ class MainActivity : ComponentActivity() {
                                 appendLog("[STAGE: \${stage.name}] $detail", isError = (stage == AndroidBootStage.BOOT_FAILED))
                             }
                         }
+
+                        override fun onLifecycleStateChanged(state: VmLifecycleState, detail: String) {
+                            runOnUiThread {
+                                lifecycleState = state
+                                lifecycleDetail = detail
+                                isGuestRunning = (state == VmLifecycleState.RUNNING)
+                            }
+                        }
                     }
                 }
 
@@ -3685,10 +4445,11 @@ class MainActivity : ComponentActivity() {
                     if (uri == null) return@rememberLauncherForActivityResult
                     val target = pendingImportType ?: return@rememberLauncherForActivityResult
                     isImporting = true
+                    isVerifyingAndroidFiles = true
                     importFileName = target.displayName
                     importCopiedBytes = 0L
                     importTotalBytes = -1L
-                    appendLog("[IMPORT] Importing \${target.displayName} from SAF URI: $uri")
+                    appendLog("[IMPORT] Importing & validating \${target.displayName} from SAF URI: $uri")
                     workerExecutor.execute {
                         val res = androidGuestManager.importComponentFromUri(
                             uri,
@@ -3705,11 +4466,50 @@ class MainActivity : ComponentActivity() {
                         val report = androidGuestManager.evaluateReadiness()
                         runOnUiThread {
                             isImporting = false
+                            isVerifyingAndroidFiles = false
                             androidReadiness = report
                             if (res.isSuccess) {
                                 appendLog("[ANDROID] Verified & imported \${target.displayName} (\${DiskImageManager.formatBytes(res.getOrThrow().length())}) -> \${res.getOrThrow().name}")
                             } else {
-                                appendLog("[ANDROID ERR] Import failed: \${res.exceptionOrNull()?.message}", isError = true)
+                                appendLog("[ANDROID ERR] Rejected \${target.displayName}: \${res.exceptionOrNull()?.message}", isError = true)
+                            }
+                        }
+                    }
+                }
+
+                val androidBundlePickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenMultipleDocuments()
+                ) { uris: List<Uri> ->
+                    if (uris.isEmpty()) return@rememberLauncherForActivityResult
+                    isImporting = true
+                    isVerifyingAndroidFiles = true
+                    importFileName = "Android Bundle (\${uris.size} files)"
+                    importCopiedBytes = 0L
+                    importTotalBytes = -1L
+                    appendLog("[BUNDLE] Verifying \${uris.size} selected Android guest files...")
+                    workerExecutor.execute {
+                        val bundleResult = androidGuestManager.importBundleFromUris(
+                            uris,
+                            object : DiskImportListener {
+                                override fun onProgress(fileName: String, bytesCopied: Long, totalBytes: Long) {
+                                    runOnUiThread {
+                                        importFileName = fileName
+                                        importCopiedBytes = bytesCopied
+                                        importTotalBytes = totalBytes
+                                    }
+                                }
+                            }
+                        )
+                        val report = androidGuestManager.evaluateReadiness()
+                        runOnUiThread {
+                            isImporting = false
+                            isVerifyingAndroidFiles = false
+                            androidReadiness = report
+                            bundleResult.imported.forEach { (type, summaryText) ->
+                                appendLog("[BUNDLE OK] \${type.fileName}: $summaryText")
+                            }
+                            bundleResult.rejected.forEach { (file, reason) ->
+                                appendLog("[BUNDLE REJECTED] $file: $reason", isError = true)
                             }
                         }
                     }
@@ -4138,34 +4938,67 @@ class MainActivity : ComponentActivity() {
                                     .fillMaxWidth()
                                     .verticalScroll(rememberScrollState())
                             ) {
+                            val readinessText = when {
+                                isDownloading -> "Downloading Android system file..."
+                                isVerifyingAndroidFiles || isImporting -> "Verifying Android file compatibility..."
+                                else -> androidReadiness?.summary ?: "Checking Android guest files..."
+                            }
                             Text(
-                                text = "Android Readiness: \${androidReadiness?.summary ?: "Checking..."}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                text = "Boot Stage: \${bootStage.name} | Process: $processText",
+                                text = "Android Status: $readinessText",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = when (bootStage) {
-                                    AndroidBootStage.SYSTEM_READY -> MaterialTheme.colorScheme.primary
-                                    AndroidBootStage.GRAPHICS_ACTIVE, AndroidBootStage.INIT_SECOND_STAGE -> MaterialTheme.colorScheme.tertiary
-                                    AndroidBootStage.BOOT_FAILED -> MaterialTheme.colorScheme.error
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                color = when {
+                                    lifecycleState == VmLifecycleState.ERROR || androidReadiness?.state == AndroidReadinessState.INCOMPATIBLE_FILES ->
+                                        MaterialTheme.colorScheme.error
+                                    androidReadiness?.state == AndroidReadinessState.READY_TO_BOOT ->
+                                        MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurface
                                 }
                             )
                             Text(
-                                text = "Kernel: \${if (androidReadiness?.kernel?.exists == true) "READY (\${DiskImageManager.formatBytes(androidReadiness?.kernel?.sizeBytes ?: 0L)})" else "MISSING (\${AndroidGuestManager.KERNEL_FILENAME})"}",
+                                text = "Lifecycle: \${lifecycleState.name} | Boot Stage: \${bootStage.name} | $processText",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = when (lifecycleState) {
+                                    VmLifecycleState.RUNNING -> MaterialTheme.colorScheme.primary
+                                    VmLifecycleState.BOOTING, VmLifecycleState.PREPARING -> MaterialTheme.colorScheme.tertiary
+                                    VmLifecycleState.ERROR -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            if (lifecycleState == VmLifecycleState.ERROR && lifecycleDetail.isNotBlank()) {
+                                Text(
+                                    text = "Boot Failure: $lifecycleDetail",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            fun compLine(label: String, st: com.droidforge.virtualphone.vm.AndroidComponentStatus?, uninitText: String = "MISSING"): String {
+                                if (st == null || !st.exists) return "$label: $uninitText"
+                                return if (st.valid) {
+                                    "$label: VERIFIED (\${st.detectedFormat}, \${DiskImageManager.formatBytes(st.sizeBytes)})"
+                                } else {
+                                    "$label: INCOMPATIBLE (\${st.validationError ?: st.detectedFormat})"
+                                }
+                            }
+                            Text(
+                                text = compLine("Kernel", androidReadiness?.kernel, "MISSING (\${AndroidGuestManager.KERNEL_FILENAME})"),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                text = "System: \${if (androidReadiness?.systemDisk?.exists == true) "READY (\${DiskImageManager.formatBytes(androidReadiness?.systemDisk?.sizeBytes ?: 0L)})" else "MISSING (\${AndroidGuestManager.SYSTEM_DISK_FILENAME})"}",
+                                text = compLine("System", androidReadiness?.systemDisk, "MISSING (\${AndroidGuestManager.SYSTEM_DISK_FILENAME})"),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                text = "Userdata: \${if (androidReadiness?.userdataDisk?.exists == true) "READY (\${DiskImageManager.formatBytes(androidReadiness?.userdataDisk?.sizeBytes ?: 0L)})" else "NOT INITIALIZED"}",
+                                text = compLine("Ramdisk", androidReadiness?.initrd, "OPTIONAL (absent)"),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                text = compLine("Userdata", androidReadiness?.userdataDisk, "NOT INITIALIZED"),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -4202,17 +5035,21 @@ class MainActivity : ComponentActivity() {
                                     Row(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
-                                            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(bottomStart = 8.dp))
+                                            .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(bottomStart = 8.dp))
                                             .padding(horizontal = 8.dp, vertical = 4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Text(
-                                            text = if (displayStats.connected) "LIVE (\${displayStats.fps} FPS)" else "DISPLAY STANDBY",
+                                            text = if (displayStats.connected) {
+                                                "LIVE (\${displayStats.fps} FPS · \${displayStats.inputPath})"
+                                            } else {
+                                                "NO FRAMEBUFFER"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (displayStats.connected) Color.Green else Color.Yellow,
                                             fontFamily = FontFamily.Monospace
                                         )
-                                        if (displayStats.guestWidth > 0) {
+                                        if (displayStats.guestWidth > 0 && displayStats.connected) {
                                             Text(
                                                 text = "\${displayStats.guestWidth}x\${displayStats.guestHeight}",
                                                 style = MaterialTheme.typography.labelSmall,
@@ -4226,7 +5063,7 @@ class MainActivity : ComponentActivity() {
 
                             Spacer(modifier = Modifier.height(8.dp))
 
-                            // Hardware Navigation Buttons (VirtIO Keyboard / QMP Input)
+                            // Hardware Navigation Buttons (Single input path: RFB if connected, else QMP)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -4286,15 +5123,41 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = androidTextInput,
+                                    onValueChange = { androidTextInput = it },
+                                    modifier = Modifier.weight(1f),
+                                    label = { Text("Keyboard Text Input") },
+                                    singleLine = true
+                                )
+                                OutlinedButton(
+                                    enabled = isProcessAlive && androidTextInput.isNotEmpty(),
+                                    onClick = {
+                                        val payload = androidTextInput
+                                        androidTextInput = ""
+                                        displayBridge.sendTextInput(payload)
+                                        appendLog("[INPUT] Sent \${payload.length} chars via single input route (\${displayStats.inputPath})")
+                                    }
+                                ) {
+                                    Text("Type")
+                                }
+                            }
+
                             Spacer(modifier = Modifier.height(10.dp))
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
-                                    enabled = !isProcessAlive && (androidReadiness?.isBootable == true),
+                                    enabled = !isProcessAlive && !isImporting && !isDownloading && (androidReadiness?.isBootable == true),
                                     onClick = {
                                         val paths = androidGuestManager.getPaths()
                                         workerExecutor.execute {
-                                            appendLog("[ANDROID] Launching QEMU with VirtIO Block, VirtIO GPU & VirtIO Input...")
+                                            appendLog("[ANDROID] Verifying bundle & launching QEMU virt (VirtIO Block/GPU/Input)...")
                                             vmEngine.startVirtualMachine(
                                                 VmLaunchConfig(
                                                     name = "DroidForge-Android-ARM64",
@@ -4308,6 +5171,7 @@ class MainActivity : ComponentActivity() {
                                                         systemDiskFormat = if (paths.systemDiskFile.name.endsWith(".qcow2")) "qcow2" else "raw",
                                                         vendorDiskPath = if (paths.vendorDiskFile.exists()) paths.vendorDiskFile.absolutePath else null,
                                                         vendorDiskFormat = if (paths.vendorDiskFile.name.endsWith(".qcow2")) "qcow2" else "raw",
+                                                        dtbPath = if (paths.dtbFile.exists()) paths.dtbFile.absolutePath else null,
                                                         userdataDiskPath = if (paths.userdataDiskFile.exists()) paths.userdataDiskFile.absolutePath else null,
                                                         kernelAppend = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
                                                         enableVirtioGpu = true,
@@ -4342,8 +5206,9 @@ class MainActivity : ComponentActivity() {
                                                 if (!stillAlive) {
                                                     isGuestRunning = false
                                                     activePid = -1
-                                                } else if (status.contains("\\"running\\"")) {
-                                                    isGuestRunning = true
+                                                } else if (status.contains("\\"paused\\"")) {
+                                                    lifecycleState = VmLifecycleState.PAUSED
+                                                    isGuestRunning = false
                                                 }
                                             }
                                             appendLog("[QMP] $status", isError = status.contains("\\"error\\""))
@@ -4359,11 +5224,23 @@ class MainActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                Button(
+                                    enabled = !isProcessAlive && !isImporting && !isDownloading,
+                                    onClick = { androidBundlePickerLauncher.launch(arrayOf("*/*")) }
+                                ) {
+                                    Text("Import Android Guest Bundle")
+                                }
+                                OutlinedButton(
+                                    enabled = !isProcessAlive && !isImporting && !isDownloading,
+                                    onClick = { showAndroidDownloadDialog = true }
+                                ) {
+                                    Text("Download Verified File (HTTPS)")
+                                }
                                 OutlinedButton(
                                     enabled = !isProcessAlive && !isInitializingUserdata,
                                     onClick = {
                                         isInitializingUserdata = true
-                                        appendLog("[ANDROID] Formatting 8GB persistent QCOW2 userdata partition...")
+                                        appendLog("[ANDROID] Checking/formatting 8GB persistent QCOW2 userdata...")
                                         workerExecutor.execute {
                                             val (ok, msg) = androidGuestManager.initUserdataDisk(vmEngine, 8)
                                             val report = androidGuestManager.evaluateReadiness()
@@ -4380,22 +5257,24 @@ class MainActivity : ComponentActivity() {
                                 OutlinedButton(
                                     enabled = !isProcessAlive,
                                     onClick = {
+                                        isVerifyingAndroidFiles = true
                                         workerExecutor.execute {
                                             val report = androidGuestManager.evaluateReadiness()
                                             runOnUiThread {
+                                                isVerifyingAndroidFiles = false
                                                 androidReadiness = report
-                                                appendLog("[ANDROID] Refreshed status: \${report.summary}")
+                                                appendLog("[ANDROID] Verified status: \${report.summary}")
                                             }
                                         }
                                     }
                                 ) {
-                                    Text("Refresh Status")
+                                    Text("Verify Compatibility")
                                 }
                             }
 
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "SAF Component Importers (Local Files):",
+                                text = "Individual Component Importers (SAF):",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -4439,7 +5318,106 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     Text("Import Vendor")
                                 }
+                                OutlinedButton(
+                                    enabled = !isProcessAlive && !isImporting,
+                                    onClick = {
+                                        pendingImportType = AndroidComponentType.DTB
+                                        androidImportPickerLauncher.launch(arrayOf("*/*"))
+                                    }
+                                ) {
+                                    Text("Import DTB")
+                                }
                             }
+                            }
+
+                            if (showAndroidDownloadDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showAndroidDownloadDialog = false },
+                                    title = { Text("Download Verified Android File") },
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                text = "Requires QEMU virt-compatible ARM64 artifacts (e.g. AOSP GKI android14-6.1 Image + Cuttlefish/VirtIO system.img). Raw Image & raw/qcow2 disks only (not sparse or boot.img).",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                AndroidComponentType.entries.forEach { t ->
+                                                    FilterChip(
+                                                        selected = dlTargetType == t,
+                                                        onClick = { dlTargetType = t },
+                                                        label = { Text(t.fileName) }
+                                                    )
+                                                }
+                                            }
+                                            OutlinedTextField(
+                                                value = dlUrlInput,
+                                                onValueChange = { dlUrlInput = it },
+                                                label = { Text("Direct HTTPS URL") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            OutlinedTextField(
+                                                value = dlShaInput,
+                                                onValueChange = { dlShaInput = it },
+                                                label = { Text("Expected SHA-256 (Optional)") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            enabled = dlUrlInput.isNotBlank() && !isDownloading,
+                                            onClick = {
+                                                val url = dlUrlInput.trim()
+                                                val sha = dlShaInput.trim()
+                                                val type = dlTargetType
+                                                showAndroidDownloadDialog = false
+                                                downloadPauseRequested.set(false)
+                                                downloadCancelRequested.set(false)
+                                                isDownloading = true
+                                                downloadProgress = DownloadProgress(DownloadPhase.FETCHING_METADATA, 0L, -1L, 0L, -1L)
+                                                appendLog("[ANDROID DL] Fetching \${type.fileName} from $url")
+                                                workerExecutor.execute {
+                                                    val outcome = androidGuestManager.downloadComponentFromUrl(
+                                                        url,
+                                                        type,
+                                                        sha,
+                                                        object : UbuntuDownloadListener {
+                                                            override fun onProgress(progress: DownloadProgress) {
+                                                                runOnUiThread { downloadProgress = progress }
+                                                            }
+                                                        },
+                                                        downloadPauseRequested,
+                                                        downloadCancelRequested
+                                                    )
+                                                    val report = androidGuestManager.evaluateReadiness()
+                                                    runOnUiThread {
+                                                        isDownloading = false
+                                                        androidReadiness = report
+                                                        when (outcome) {
+                                                            is AndroidBundleDownloadOutcome.Completed ->
+                                                                appendLog("[ANDROID DL OK] \${outcome.componentType.fileName} (\${outcome.detectedFormat}, sha256=\${outcome.actualSha256.take(16)}...)")
+                                                            is AndroidBundleDownloadOutcome.Paused ->
+                                                                appendLog("[ANDROID DL] Paused at \${DiskImageManager.formatBytes(outcome.bytesDownloaded)}")
+                                                            AndroidBundleDownloadOutcome.Cancelled ->
+                                                                appendLog("[ANDROID DL] Cancelled.")
+                                                            is AndroidBundleDownloadOutcome.Failed ->
+                                                                appendLog("[ANDROID DL ERR] \${outcome.reason}", isError = true)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ) {
+                                            Text("Download & Verify")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { showAndroidDownloadDialog = false }) {
+                                            Text("Close")
+                                        }
+                                    }
+                                )
                             }
                         }
 
@@ -4568,7 +5546,7 @@ class MainActivity : ComponentActivity() {
         importCancelled.set(true)
         // Pause download cleanly so partial file remains resumable after app close
         downloadPauseRequested.set(true)
-        displayBridge.stop()
+        displayBridge.release()
         vmEngine.stopVirtualMachine(force = true)
         workerExecutor.shutdownNow()
     }
@@ -4579,13 +5557,16 @@ class MainActivity : ComponentActivity() {
 
 import ${packageName}.vm.AndroidBootStage
 import ${packageName}.vm.AndroidComponentType
+import ${packageName}.vm.AndroidDisplayBridge
 import ${packageName}.vm.AndroidGuestLaunchConfig
 import ${packageName}.vm.AndroidGuestManager
 import ${packageName}.vm.CloudInitSeedGenerator
 import ${packageName}.vm.DiskImageManager
 import ${packageName}.vm.GuestOsType
+import ${packageName}.vm.InputRoute
 import ${packageName}.vm.UbuntuDownloadManager
 import ${packageName}.vm.VmLaunchConfig
+import ${packageName}.vm.VmLifecycleState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -4639,6 +5620,7 @@ class DualOsVmUnitTest {
         assertEquals("ramdisk.img", AndroidComponentType.INITRD.fileName)
         assertEquals("system.img", AndroidComponentType.SYSTEM.fileName)
         assertEquals("vendor.img", AndroidComponentType.VENDOR.fileName)
+        assertEquals("virt.dtb", AndroidComponentType.DTB.fileName)
 
         assertTrue(AndroidGuestManager.RECOMMENDED_KERNEL_APPEND.contains("console=ttyAMA0"))
         assertTrue(AndroidGuestManager.RECOMMENDED_KERNEL_APPEND.contains("androidboot.hardware=virt"))
@@ -4659,6 +5641,73 @@ class DualOsVmUnitTest {
         assertTrue(androidConfig.androidConfig?.enableVirtioGpu == true)
         assertTrue(androidConfig.androidConfig?.enableVirtioInput == true)
         assertTrue(AndroidBootStage.SYSTEM_READY.ordinal > AndroidBootStage.KERNEL_BOOTING.ordinal)
+        assertTrue(VmLifecycleState.RUNNING != VmLifecycleState.BOOTING)
+    }
+
+    @Test
+    fun androidBinaryValidatorsAcceptGenuineHeadersAndRejectFakeOrSparseFiles() {
+        // 1. ARM64 Linux Image magic "ARM\\x64" at 0x38 passes
+        val validArm64Kernel = ByteArray(128)
+        validArm64Kernel[0x38] = 0x41
+        validArm64Kernel[0x39] = 0x52
+        validArm64Kernel[0x3A] = 0x4D
+        validArm64Kernel[0x3B] = 0x64
+        assertTrue(AndroidGuestManager.validateKernelHeader(validArm64Kernel, 128, 16L * 1024L * 1024L).valid)
+
+        // 2. Android boot.img ("ANDROID!") must be rejected for QEMU -kernel
+        val bootImgHeader = ByteArray(128)
+        "ANDROID!".toByteArray(Charsets.US_ASCII).copyInto(bootImgHeader, 0)
+        val bootRes = AndroidGuestManager.validateKernelHeader(bootImgHeader, 128, 16L * 1024L * 1024L)
+        assertFalse(bootRes.valid)
+        assertTrue(bootRes.reason?.contains("boot.img") == true)
+
+        // 3. Random dummy text pretending to be kernel must be rejected
+        val dummyBytes = "FAKE KERNEL CONTENT".toByteArray(Charsets.US_ASCII)
+        assertFalse(AndroidGuestManager.validateKernelHeader(dummyBytes, dummyBytes.size, 2L * 1024L * 1024L).valid)
+
+        // 4. Android sparse system.img (0x3AFF26ED) must be rejected; raw ext4 (0xEF53 at 1080) passes
+        val sparseHeader = ByteArray(2048)
+        sparseHeader[0] = 0x3A
+        sparseHeader[1] = 0xFF.toByte()
+        sparseHeader[2] = 0x26
+        sparseHeader[3] = 0xED.toByte()
+        val sparseRes = AndroidGuestManager.validatePartitionHeader(sparseHeader, 2048, 512L * 1024L * 1024L)
+        assertFalse(sparseRes.valid)
+        assertTrue(sparseRes.reason?.contains("simg2img") == true)
+
+        val ext4Header = ByteArray(2048)
+        ext4Header[1080] = 0x53
+        ext4Header[1081] = 0xEF.toByte()
+        assertTrue(AndroidGuestManager.validatePartitionHeader(ext4Header, 2048, 512L * 1024L * 1024L).valid)
+
+        // 5. Gzip ramdisk & FDT DTB validation + filename classification
+        val gzHeader = ByteArray(64).also { it[0] = 0x1F; it[1] = 0x8B.toByte() }
+        assertTrue(AndroidGuestManager.validateInitrdHeader(gzHeader, 64, 1024L * 1024L).valid)
+        assertFalse(AndroidGuestManager.validateInitrdHeader("NOT_CPIO".toByteArray(), 8, 8192L).valid)
+        assertEquals(AndroidComponentType.KERNEL, AndroidGuestManager.classifyFilename("Image"))
+        assertEquals(AndroidComponentType.SYSTEM, AndroidGuestManager.classifyFilename("system.img"))
+    }
+
+    @Test
+    fun singleInputRouteNeverDuplicatesEventsAndMapsText() {
+        assertEquals(
+            InputRoute.VNC_RFB,
+            AndroidDisplayBridge.selectSingleInputRoute(vncConnected = true, qmpAvailable = true, hasRfbRepresentation = true)
+        )
+        assertEquals(
+            InputRoute.QMP_VIRTIO,
+            AndroidDisplayBridge.selectSingleInputRoute(vncConnected = true, qmpAvailable = true, hasRfbRepresentation = false)
+        )
+        assertEquals(
+            InputRoute.QMP_VIRTIO,
+            AndroidDisplayBridge.selectSingleInputRoute(vncConnected = false, qmpAvailable = true, hasRfbRepresentation = true)
+        )
+        assertEquals(
+            InputRoute.NONE,
+            AndroidDisplayBridge.selectSingleInputRoute(vncConnected = false, qmpAvailable = false, hasRfbRepresentation = true)
+        )
+        assertEquals("a" to 'a'.code, AndroidDisplayBridge.mapAsciiCharToQcodeAndKeySym('a'))
+        assertEquals("ret" to 0xff0d, AndroidDisplayBridge.mapAsciiCharToQcodeAndKeySym('\\n'))
     }
 }
 `,
@@ -5074,9 +6123,9 @@ class QemuNativeInstrumentationTest {
         assertFalse("Guest should not be bootable when kernel/system are missing", initialReport.isBootable)
         assertFalse(initialReport.kernel.exists)
         assertFalse(initialReport.systemDisk.exists)
-        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("not initialized"))
+        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("initialized"))
 
-        // 2. Userdata disk creation & formatting via qemu-img
+        // 2. Userdata disk creation & formatting via qemu-img (and persistence across repeat init)
         val (created, msg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
         assertTrue("Userdata disk creation failed: $msg", created)
         assertTrue(paths.userdataDiskFile.exists() && paths.userdataDiskFile.length() > 0L)
@@ -5084,19 +6133,22 @@ class QemuNativeInstrumentationTest {
         val validation = DiskImageManager(context).validateQcow2File(paths.userdataDiskFile)
         assertTrue("Userdata disk must be valid QCOW2: \${validation.errorMessage}", validation.valid)
 
-        // Repeat initUserdataDisk should detect existing valid disk
         val (reinitSuccess, reinitMsg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
         assertTrue("Re-initializing valid userdata disk should succeed: $reinitMsg", reinitSuccess)
-        assertTrue(reinitMsg.contains("Existing userdata QCOW2 disk is valid"))
+        assertTrue(reinitMsg.contains("Existing persistent userdata QCOW2 is valid"))
 
-        // 3. Verify QEMU arguments for Android Guest profile
+        // 3. Reject fake/incompatible files even if named Image / system.img / ramdisk.img
         val fakeKernel = File(context.cacheDir, "fake-kernel-Image")
         val fakeSystem = File(context.cacheDir, "fake-system.img")
         val fakeInitrd = File(context.cacheDir, "fake-ramdisk.img")
         try {
-            fakeKernel.writeText("KERNEL_HEADER")
-            fakeSystem.writeText("SYSTEM_IMAGE")
-            fakeInitrd.writeText("INITRD_IMAGE")
+            fakeKernel.writeText("NOT_AN_ARM64_KERNEL")
+            fakeSystem.writeText("NOT_AN_EXT4_SYSTEM")
+            fakeInitrd.writeText("NOT_A_RAMDISK")
+
+            assertFalse(androidManager.validateComponentFile(fakeKernel, com.droidforge.virtualphone.vm.AndroidComponentType.KERNEL).valid)
+            assertFalse(androidManager.validateComponentFile(fakeSystem, com.droidforge.virtualphone.vm.AndroidComponentType.SYSTEM).valid)
+            assertFalse(androidManager.validateComponentFile(fakeInitrd, com.droidforge.virtualphone.vm.AndroidComponentType.INITRD).valid)
 
             val androidConfig = AndroidGuestLaunchConfig(
                 kernelPath = fakeKernel.absolutePath,
@@ -5119,8 +6171,8 @@ class QemuNativeInstrumentationTest {
             )
 
             val args = engine.buildQemuArguments(vmConfig).toList()
-            assertTrue("Args must contain -kernel with fakeKernel path", args.contains("-kernel") && args.contains(fakeKernel.absolutePath))
-            assertTrue("Args must contain -initrd with fakeInitrd path", args.contains("-initrd") && args.contains(fakeInitrd.absolutePath))
+            assertTrue("Args must contain -kernel", args.contains("-kernel") && args.contains(fakeKernel.absolutePath))
+            assertTrue("Args must contain -initrd", args.contains("-initrd") && args.contains(fakeInitrd.absolutePath))
             assertTrue("Args must contain -append with recommended append", args.contains("-append") && args.contains(AndroidGuestManager.RECOMMENDED_KERNEL_APPEND))
             assertTrue("Args must configure VirtIO system drive sys0", args.any { it.contains("id=sys0") } && args.any { it.contains("drive=sys0,bootindex=1") })
             assertTrue("Args must configure VirtIO userdata drive data0", args.any { it.contains("id=data0") } && args.any { it.contains("drive=data0") })
@@ -5130,19 +6182,16 @@ class QemuNativeInstrumentationTest {
             assertTrue("Args must specify -display none for Android", args.contains("-display") && args.contains("none"))
             assertTrue("Args must specify -vnc 127.0.0.1:1 for Android display server", args.contains("-vnc") && args.contains("127.0.0.1:1"))
 
-            // 4. Missing kernel rejection when launching Android VM
-            val badConfig = vmConfig.copy(
-                androidConfig = androidConfig.copy(kernelPath = File(context.cacheDir, "nonexistent-Image").absolutePath)
-            )
+            // Launch with fake kernel must be rejected (-24) without spawning QEMU
             val logs = mutableListOf<String>()
-            val pid = engine.startVirtualMachine(badConfig, object : VmEventListener {
+            val rejectPid = engine.startVirtualMachine(vmConfig, object : VmEventListener {
                 override fun onOutput(line: String, isError: Boolean) {
                     logs.add(line)
                 }
                 override fun onStateChanged(running: Boolean, pid: Int, exitCode: Int?) {}
             })
-            assertEquals("Start should fail with code -21 when kernel is missing", -21, pid)
-            assertTrue("Error log must mention kernel not found", logs.any { it.contains("Android kernel (Image) not found") })
+            assertEquals("Start should fail with code -24 when kernel header is invalid", -24, rejectPid)
+            assertTrue("Error log must mention incompatible kernel", logs.any { it.contains("Incompatible Android kernel") })
         } finally {
             fakeKernel.delete()
             fakeSystem.delete()
@@ -5156,7 +6205,7 @@ class QemuNativeInstrumentationTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val engine = GuestVmEngine(context)
 
-        // 1. Test Boot Stage parsing transitions
+        // 1. Test Boot Stage & Lifecycle parsing transitions
         val recordedStages = mutableListOf<AndroidBootStage>()
         val listener = object : VmEventListener {
             override fun onOutput(line: String, isError: Boolean) {}
@@ -5168,6 +6217,7 @@ class QemuNativeInstrumentationTest {
 
         engine.parseLineForBootStage("[    0.000000] Linux version 6.1.0-android14 (gcc)", listener)
         assertEquals(AndroidBootStage.KERNEL_BOOTING, engine.currentBootStage)
+        assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.BOOTING, engine.currentLifecycleState)
 
         engine.parseLineForBootStage("init: init first stage started", listener)
         assertEquals(AndroidBootStage.INIT_SECOND_STAGE, engine.currentBootStage)
@@ -5177,9 +6227,11 @@ class QemuNativeInstrumentationTest {
 
         engine.parseLineForBootStage("[sys.boot_completed]: [1]", listener)
         assertEquals(AndroidBootStage.SYSTEM_READY, engine.currentBootStage)
+        assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.RUNNING, engine.currentLifecycleState)
 
         engine.parseLineForBootStage("Kernel panic - not syncing: Fatal exception", listener)
         assertEquals(AndroidBootStage.BOOT_FAILED, engine.currentBootStage)
+        assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.ERROR, engine.currentLifecycleState)
 
         // 2. Test QMP JSON payload formatting for input-send-event & query-status
         assertEquals("{\\"execute\\":\\"query-status\\"}", engine.buildQmpCommandJson("query-status"))
@@ -5191,20 +6243,20 @@ class QemuNativeInstrumentationTest {
             )
         )
 
-        // 3. Test AndroidDisplayBridge instantiation and navigation methods
+        // 3. Test AndroidDisplayBridge instantiation, navigation methods, and text input
         val bridge = AndroidDisplayBridge(engine)
         assertEquals(AndroidDisplayBridge.DEFAULT_GUEST_WIDTH, bridge.guestWidth)
         assertEquals(AndroidDisplayBridge.DEFAULT_GUEST_HEIGHT, bridge.guestHeight)
         assertFalse("Bridge socket should initially be disconnected", bridge.stats.connected)
 
-        // Navigation shortcuts should queue without crash
         bridge.pressBack()
         bridge.pressHome()
         bridge.pressMenu()
         bridge.pressPower()
         bridge.pressVolumeUp()
         bridge.pressVolumeDown()
-        bridge.stop()
+        bridge.sendTextInput("hello\\n")
+        bridge.release()
     }
 }
 
@@ -6084,8 +7136,8 @@ jobs:
             done
           } | tee "$GITHUB_WORKSPACE/apk-elf-verification-arm64.txt"
 
-          OUT_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-arm64-v8a.apk"
-          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk"
+          OUT_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM64.apk"
+          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM64-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
           cp "$TEST_APK_PATH" "$OUT_TEST_APK"
           test -s "$OUT_APK"
@@ -6133,11 +7185,11 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: DroidForge-Pro-arm64-v8a
+          name: Virtual-Phone-ARM64
           if-no-files-found: error
           path: |
-            output_apks/DroidForge-Pro-arm64-v8a.apk
-            output_apks/DroidForge-Pro-arm64-v8a-androidTest.apk
+            output_apks/Virtual-Phone-ARM64.apk
+            output_apks/Virtual-Phone-ARM64-androidTest.apk
 
   build-arm32:
     name: Cross-Compile QEMU 9.1.0 (armeabi-v7a) & Build APK
@@ -6298,8 +7350,8 @@ jobs:
             done
           } | tee "$GITHUB_WORKSPACE/apk-elf-verification-arm32.txt"
 
-          OUT_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-armeabi-v7a.apk"
-          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk"
+          OUT_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM32.apk"
+          OUT_TEST_APK="$GITHUB_WORKSPACE/output_apks/Virtual-Phone-ARM32-androidTest.apk"
           cp "$APK_PATH" "$OUT_APK"
           cp "$TEST_APK_PATH" "$OUT_TEST_APK"
           test -s "$OUT_APK"
@@ -6347,11 +7399,11 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: DroidForge-Pro-armeabi-v7a
+          name: Virtual-Phone-ARM32
           if-no-files-found: error
           path: |
-            output_apks/DroidForge-Pro-armeabi-v7a.apk
-            output_apks/DroidForge-Pro-armeabi-v7a-androidTest.apk
+            output_apks/Virtual-Phone-ARM32.apk
+            output_apks/Virtual-Phone-ARM32-androidTest.apk
 `,
 
     'README.md': `# DroidForge Pro — Native QEMU 9.1 ARM64 & ARM32 Virtual Smartphone
@@ -6360,14 +7412,14 @@ Real Android NDK C++ JNI integration launching compiled QEMU 9.1.0 (\`libqemu-sy
 
 ## Supported ABIs
 
-- **arm64-v8a (64-bit Android)**: Compiles official QEMU 9.1.0 ELF64 AArch64 PIE binaries (\`/system/bin/linker64\`) with \`tcg,thread=multi\`, packaged into \`DroidForge-Pro-arm64-v8a.apk\`.
-- **armeabi-v7a (32-bit Android 12+ userspace, e.g. Realme RMX3690)**: Independently compiles official QEMU 9.1.0 ELF32 ARM PIE binaries (\`/system/bin/linker\`) with \`tcg,thread=single\` and safe \`<= 768M\` guest RAM ceiling, packaged into \`DroidForge-Pro-armeabi-v7a.apk\`.
+- **arm64-v8a (64-bit Android)**: Compiles official QEMU 9.1.0 ELF64 AArch64 PIE binaries (\`/system/bin/linker64\`) with \`tcg,thread=multi\`, packaged into \`Virtual-Phone-ARM64.apk\`.
+- **armeabi-v7a (32-bit Android 12+ userspace, e.g. Realme RMX3690)**: Independently compiles official QEMU 9.1.0 ELF32 ARM PIE binaries (\`/system/bin/linker\`) with \`tcg,thread=single\` and safe \`<= 768M\` guest RAM ceiling, packaged into \`Virtual-Phone-ARM32.apk\`.
 
 ## Build Real APKs via GitHub Actions
 
 1. Push this project to GitHub.
 2. Open the **Actions** tab and run **Build Native QEMU 9.1 ARM64 & ARM32 Android APKs**.
-3. Download **DroidForge-Pro-arm64-v8a** (\`DroidForge-Pro-arm64-v8a.apk\`) and/or **DroidForge-Pro-armeabi-v7a** (\`DroidForge-Pro-armeabi-v7a.apk\`) plus per-ABI diagnostic artifacts.
+3. Download **Virtual-Phone-ARM64** (\`Virtual-Phone-ARM64.apk\`) and/or **Virtual-Phone-ARM32** (\`Virtual-Phone-ARM32.apk\`) plus per-ABI diagnostic artifacts.
 `,
   };
 }

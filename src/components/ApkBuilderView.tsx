@@ -36,8 +36,8 @@ export const ApkBuilderView: React.FC<ApkBuilderViewProps> = ({ config, buildSta
           <p className="text-xs md:text-sm text-slate-300 max-w-2xl leading-relaxed">
             Real APKs cannot be compiled inside a browser tab. Export this complete Gradle + Android NDK project and push it to GitHub Actions to cross-compile official{' '}
             <span className="font-mono text-teal-300">QEMU 9.1.0 (aarch64-softmmu)</span> into{' '}
-            <span className="font-mono text-teal-300">DroidForge-Pro-arm64-v8a.apk</span> and{' '}
-            <span className="font-mono text-teal-300">DroidForge-Pro-armeabi-v7a.apk</span>.
+            <span className="font-mono text-teal-300">Virtual-Phone-ARM64.apk</span> and{' '}
+            <span className="font-mono text-teal-300">Virtual-Phone-ARM32.apk</span>.
           </p>
         </div>
 
@@ -61,7 +61,7 @@ export const ApkBuilderView: React.FC<ApkBuilderViewProps> = ({ config, buildSta
             <div className="text-xs font-bold text-emerald-300">arm64-v8a (64-bit Android) — Supported</div>
             <p className="text-[11px] text-slate-300 leading-relaxed">
               <span className="font-mono text-teal-300">build-arm64</span> compiles QEMU 9.1.0 ELF64 AArch64 PIE (<span className="font-mono text-teal-300">/system/bin/linker64</span>) with multi-threaded TCG into{' '}
-              <span className="font-mono text-teal-300">DroidForge-Pro-arm64-v8a.apk</span>.
+              <span className="font-mono text-teal-300">Virtual-Phone-ARM64.apk</span>.
             </p>
           </div>
         </div>
@@ -73,7 +73,7 @@ export const ApkBuilderView: React.FC<ApkBuilderViewProps> = ({ config, buildSta
             <p className="text-[11px] text-slate-300 leading-relaxed">
               <span className="font-mono text-teal-300">build-arm32</span> independently compiles QEMU 9.1.0 ELF32 ARM PIE (<span className="font-mono text-teal-300">/system/bin/linker</span>) with{' '}
               <span className="font-mono text-teal-300">tcg,thread=single</span> &amp; safe &le;768 MB RAM cap into{' '}
-              <span className="font-mono text-teal-300">DroidForge-Pro-armeabi-v7a.apk</span>.
+              <span className="font-mono text-teal-300">Virtual-Phone-ARM32.apk</span>.
             </p>
           </div>
         </div>
