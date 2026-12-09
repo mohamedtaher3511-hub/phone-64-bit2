@@ -61,21 +61,25 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
           chmod +x "$GITHUB_WORKSPACE/scripts/build-qemu-android.sh"
-          bash "$GITHUB_WORKSPACE/scripts/build-qemu-android.sh" "$GITHUB_WORKSPACE/android" arm64-v8a 2>&1 | tee "$GITHUB_WORKSPACE/qemu-build-verification-arm64.txt"
+          bash "$GITHUB_WORKSPACE/scripts/build-qemu-android.sh" "$ANDROID_DIR" arm64-v8a 2>&1 | tee "$GITHUB_WORKSPACE/qemu-build-verification-arm64.txt"
 
       - name: Verify compiled ARM64 QEMU binaries exist before Gradle
         shell: bash
         run: |
           set -Eeuo pipefail
-          JNI_DIR="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
+          JNI_DIR="$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a"
           for bin in libqemu-system-aarch64.so libqemu-img.so; do
             if [ ! -s "$JNI_DIR/$bin" ] || [ ! -x "$JNI_DIR/$bin" ]; then
               echo "ERROR: Required ARM64 JNI binary missing or not executable: $JNI_DIR/$bin" >&2
               exit 1
             fi
           done
-          BIOS_FILE="$GITHUB_WORKSPACE/android/app/src/main/assets/qemu/edk2-aarch64-code.fd"
+          BIOS_FILE="$ANDROID_DIR/app/src/main/assets/qemu/edk2-aarch64-code.fd"
           if [ ! -s "$BIOS_FILE" ]; then
             echo "ERROR: Required UEFI firmware missing or empty: $BIOS_FILE" >&2
             exit 1
@@ -90,7 +94,9 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          cd "$GITHUB_WORKSPACE/android"
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
+          cd "$ANDROID_DIR"
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
           ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest \
@@ -100,9 +106,11 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
           mkdir -p "$GITHUB_WORKSPACE/output_apks" "$GITHUB_WORKSPACE/apk-verify-arm64"
-          APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
-          TEST_APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+          APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          TEST_APK_PATH="$ANDROID_DIR/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
           if [ ! -s "$APK_PATH" ]; then
             echo "ERROR: ARM64 APK was not created at $APK_PATH" >&2
             exit 1
@@ -173,6 +181,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
           mkdir -p "$GITHUB_WORKSPACE/diagnostics-arm64"
           for diag in \
             "$GITHUB_WORKSPACE/qemu-build-verification-arm64.txt" \
@@ -181,7 +191,7 @@ jobs:
             "$GITHUB_WORKSPACE/apk-manifest-arm64.txt" \
             "$GITHUB_WORKSPACE/apk-elf-verification-arm64.txt" \
             "$GITHUB_WORKSPACE/apk-metadata-arm64.txt" \
-            "$GITHUB_WORKSPACE/android/app/build/reports/lint-results-debug.txt"; do
+            "$ANDROID_DIR/app/build/reports/lint-results-debug.txt"; do
             if [ -f "$diag" ]; then
               cp "$diag" "$GITHUB_WORKSPACE/diagnostics-arm64/"
             fi
@@ -269,21 +279,25 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
           chmod +x "$GITHUB_WORKSPACE/scripts/build-qemu-android.sh"
-          bash "$GITHUB_WORKSPACE/scripts/build-qemu-android.sh" "$GITHUB_WORKSPACE/android" armeabi-v7a 2>&1 | tee "$GITHUB_WORKSPACE/qemu-build-verification-arm32.txt"
+          bash "$GITHUB_WORKSPACE/scripts/build-qemu-android.sh" "$ANDROID_DIR" armeabi-v7a 2>&1 | tee "$GITHUB_WORKSPACE/qemu-build-verification-arm32.txt"
 
       - name: Verify compiled ARM32 QEMU binaries exist before Gradle
         shell: bash
         run: |
           set -Eeuo pipefail
-          JNI_DIR="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/armeabi-v7a"
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
+          JNI_DIR="$ANDROID_DIR/app/src/main/jniLibs/armeabi-v7a"
           for bin in libqemu-system-aarch64.so libqemu-img.so; do
             if [ ! -s "$JNI_DIR/$bin" ] || [ ! -x "$JNI_DIR/$bin" ]; then
               echo "ERROR: Required ARM32 JNI binary missing or not executable: $JNI_DIR/$bin" >&2
               exit 1
             fi
           done
-          BIOS_FILE="$GITHUB_WORKSPACE/android/app/src/main/assets/qemu/edk2-aarch64-code.fd"
+          BIOS_FILE="$ANDROID_DIR/app/src/main/assets/qemu/edk2-aarch64-code.fd"
           if [ ! -s "$BIOS_FILE" ]; then
             echo "ERROR: Required UEFI firmware missing or empty: $BIOS_FILE" >&2
             exit 1
@@ -298,7 +312,9 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          cd "$GITHUB_WORKSPACE/android"
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
+          cd "$ANDROID_DIR"
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
           ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest \
@@ -308,9 +324,11 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
           mkdir -p "$GITHUB_WORKSPACE/output_apks" "$GITHUB_WORKSPACE/apk-verify-arm32"
-          APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
-          TEST_APK_PATH="$GITHUB_WORKSPACE/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+          APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          TEST_APK_PATH="$ANDROID_DIR/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
           if [ ! -s "$APK_PATH" ]; then
             echo "ERROR: ARM32 APK was not created at $APK_PATH" >&2
             exit 1
@@ -387,6 +405,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          ANDROID_DIR="$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/android/app" ]; then ANDROID_DIR="$GITHUB_WORKSPACE/android"; fi
           mkdir -p "$GITHUB_WORKSPACE/diagnostics-arm32"
           for diag in \
             "$GITHUB_WORKSPACE/qemu-build-verification-arm32.txt" \
@@ -395,7 +415,7 @@ jobs:
             "$GITHUB_WORKSPACE/apk-manifest-arm32.txt" \
             "$GITHUB_WORKSPACE/apk-elf-verification-arm32.txt" \
             "$GITHUB_WORKSPACE/apk-metadata-arm32.txt" \
-            "$GITHUB_WORKSPACE/android/app/build/reports/lint-results-debug.txt"; do
+            "$ANDROID_DIR/app/build/reports/lint-results-debug.txt"; do
             if [ -f "$diag" ]; then
               cp "$diag" "$GITHUB_WORKSPACE/diagnostics-arm32/"
             fi

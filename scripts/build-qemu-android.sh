@@ -11,7 +11,7 @@ set -Eeuo pipefail
 #   TARGET_ABI=armeabi-v7a bash scripts/build-qemu-android.sh android
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ANDROID_DIR="${1:-$ROOT_DIR/android}"
+ANDROID_DIR="${1:-$([[ -d "$ROOT_DIR/android/app" ]] && echo "$ROOT_DIR/android" || echo "$ROOT_DIR")}"
 TARGET_ABI="${2:-${TARGET_ABI:-arm64-v8a}}"
 
 case "$TARGET_ABI" in
@@ -658,9 +658,9 @@ QEMU_EXTRA_LDFLAGS="-pie -L$SYSROOT/lib${ARCH_LDFLAGS:+ $ARCH_LDFLAGS}"
     --extra-cflags="$QEMU_EXTRA_CFLAGS" \
     --extra-ldflags="$QEMU_EXTRA_LDFLAGS"
 
-  echo "==> Checking configured QEMU 9.1.0 features ($TARGET_ABI / TCG / 9p / VirtFS / aarch64-softmmu):"
+  echo "==> Checking configured QEMU 9.1.0 features ($TARGET_ABI / TCG / VNC / 9p / VirtFS / aarch64-softmmu):"
   if [[ -f config-host.h ]]; then
-    grep -E "CONFIG_TCG|CONFIG_VIRTFS|CONFIG_FSDEV_9P|CONFIG_VIRTIO_9P|HOST_|CONFIG_ATOMIC64" config-host.h
+    grep -E "CONFIG_TCG|CONFIG_VNC|CONFIG_VIRTFS|CONFIG_FSDEV_9P|CONFIG_VIRTIO_9P|HOST_|CONFIG_ATOMIC64" config-host.h
   fi
   if [[ -f aarch64-softmmu-config-target.h ]]; then
     grep -E "TARGET_AARCH64|CONFIG_TCG" aarch64-softmmu-config-target.h

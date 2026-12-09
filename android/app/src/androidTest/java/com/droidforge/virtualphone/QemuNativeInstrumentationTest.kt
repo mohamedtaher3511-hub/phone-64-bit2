@@ -264,6 +264,10 @@ class QemuNativeInstrumentationTest {
         ).toList()
         assertTrue("Args must attach primary virtio-blk drive", args.any { it.contains("drive=hd0,bootindex=1") })
         assertTrue("Args must attach cloud-init CIDATA drive", args.any { it.contains("id=cidata") })
+        assertTrue("Ubuntu TCG args must stay on cortex-a57", args.contains("cortex-a57"))
+        assertTrue("Ubuntu args must stay -nographic", args.contains("-nographic"))
+        assertFalse("Ubuntu args must NOT attach Android vdb userdata", args.any { it.contains("id=vdb") })
+        assertFalse("Ubuntu args must NOT open Android VNC", args.contains("-vnc"))
         if (engine.isHost64Bit()) {
             assertTrue("64-bit host should enable tcg,thread=multi", args.contains("tcg,thread=multi"))
             assertTrue("64-bit host should allow 2048M RAM", args.contains("2048M"))
@@ -402,28 +406,42 @@ class QemuNativeInstrumentationTest {
         assertEquals("Image", paths.kernelFile.name)
         assertEquals("ramdisk.img", paths.initrdFile.name)
         assertEquals("system.img", paths.systemDiskFile.name)
+        assertEquals("vda.qcow2", paths.uefiSystemDiskFile.name)
+        assertEquals("efi_vars.fd", paths.efiVarsFile.name)
         assertEquals("userdata.qcow2", paths.userdataDiskFile.name)
+        assertNotEquals(
+            "Android userdata path must stay separated from Ubuntu QCOW2 path",
+            File(DiskImageManager(context).getDefaultDiskPath()).canonicalPath,
+            paths.userdataDiskFile.canonicalPath
+        )
 
         // 1. Initial readiness report without files
         val initialReport = androidManager.evaluateReadiness()
-        assertFalse("Guest should not be bootable when kernel/system are missing", initialReport.isBootable)
+        assertFalse("Guest should not be bootable when kernel/system/vda.qcow2 are missing", initialReport.isBootable)
         assertFalse(initialReport.kernel.exists)
         assertFalse(initialReport.systemDisk.exists)
-        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("initialized"))
+        assertFalse(initialReport.uefiSystemDisk.exists)
+        assertTrue(initialReport.summary.contains("missing") || initialReport.summary.contains("Bundle"))
 
-        // 2. Userdata disk creation & formatting via qemu-img (and persistence across repeat init)
-        val (created, msg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
+        // 2. Userdata init requires verified Android system image first; after placing valid UEFI QCOW2 vda.qcow2 it succeeds & persists
+        val (blockedInit, blockedMsg) = androidManager.initUserdataDisk(engine, sizeGb = 2)
+        assertFalse("initUserdataDisk should refuse before system image exists", blockedInit)
+        assertTrue(blockedMsg.contains("Verify compatible"))
+
+        val (_, vdaMsg) = engine.createDiskImage(paths.uefiSystemDiskFile.absolutePath, 1)
+        assertTrue("vda.qcow2 creation failed: $vdaMsg", paths.uefiSystemDiskFile.exists())
+        val (created, msg) = androidManager.initUserdataDisk(engine, sizeGb = 2)
         assertTrue("Userdata disk creation failed: $msg", created)
         assertTrue(paths.userdataDiskFile.exists() && paths.userdataDiskFile.length() > 0L)
 
         val validation = DiskImageManager(context).validateQcow2File(paths.userdataDiskFile)
         assertTrue("Userdata disk must be valid QCOW2: ${validation.errorMessage}", validation.valid)
 
-        val (reinitSuccess, reinitMsg) = androidManager.initUserdataDisk(engine, sizeGb = 1)
+        val (reinitSuccess, reinitMsg) = androidManager.initUserdataDisk(engine, sizeGb = 2)
         assertTrue("Re-initializing valid userdata disk should succeed: $reinitMsg", reinitSuccess)
-        assertTrue(reinitMsg.contains("Existing persistent userdata QCOW2 is valid"))
+        assertTrue(reinitMsg.contains("Existing persistent userdata QCOW2 preserved"))
 
-        // 3. Reject fake/incompatible files even if named Image / system.img / ramdisk.img
+        // 3. Reject fake/incompatible files even if named Image / system.img / ramdisk.img + check UEFI_DISK args
         val fakeKernel = File(context.cacheDir, "fake-kernel-Image")
         val fakeSystem = File(context.cacheDir, "fake-system.img")
         val fakeInitrd = File(context.cacheDir, "fake-ramdisk.img")
@@ -436,7 +454,60 @@ class QemuNativeInstrumentationTest {
             assertFalse(androidManager.validateComponentFile(fakeSystem, com.droidforge.virtualphone.vm.AndroidComponentType.SYSTEM).valid)
             assertFalse(androidManager.validateComponentFile(fakeInitrd, com.droidforge.virtualphone.vm.AndroidComponentType.INITRD).valid)
 
+            val biosPath = extractBiosIfPresent(context)
+            val testEfiVarsQcow = File(context.cacheDir, "test-efi-vars.fd")
+            val qcowEfiBytes = ByteArray(104).apply {
+                this[0] = 'Q'.code.toByte()
+                this[1] = 'F'.code.toByte()
+                this[2] = 'I'.code.toByte()
+                this[3] = 0xFB.toByte()
+                java.nio.ByteBuffer.wrap(this).order(java.nio.ByteOrder.BIG_ENDIAN).apply {
+                    putInt(4, 3)
+                    putInt(20, 16)
+                    putLong(24, 64L * 1024L * 1024L)
+                    putInt(100, 104)
+                }
+            }
+            testEfiVarsQcow.writeBytes(qcowEfiBytes)
+            try {
+                assertTrue(
+                    "QCOW2 efi_vars.fd must pass EFI_VARS validation",
+                    androidManager.validateComponentFile(testEfiVarsQcow, com.droidforge.virtualphone.vm.AndroidComponentType.EFI_VARS).valid
+                )
+                if (biosPath != null) {
+                    val uefiArgs = engine.buildQemuArguments(
+                        VmLaunchConfig(
+                            name = "Android-UEFI-Test",
+                            osType = GuestOsType.ANDROID,
+                            cpuCores = 4,
+                            ramMb = 2048,
+                            androidConfig = AndroidGuestLaunchConfig(
+                                bootProfile = com.droidforge.virtualphone.vm.AndroidBootProfile.UEFI_DISK,
+                                biosPath = biosPath,
+                                efiVarsPath = testEfiVarsQcow.absolutePath,
+                                uefiSystemDiskPath = paths.uefiSystemDiskFile.absolutePath,
+                                userdataDiskPath = paths.userdataDiskFile.absolutePath,
+                                enableVirtioGpu = true,
+                                enableVirtioInput = true
+                            )
+                        )
+                    ).toList()
+                    assertTrue("UEFI args must attach pflash0 BIOS with file.locking=off", uefiArgs.any { it.contains("if=pflash,unit=0") && it.contains("file.locking=off") })
+                    assertTrue("UEFI args must detect QCOW2 efi_vars.fd format=qcow2 on pflash1", uefiArgs.any { it.contains("if=pflash,unit=1") && it.contains("format=qcow2") })
+                    assertTrue("UEFI args must attach vda.qcow2 with discard=unmap", uefiArgs.any { it.contains("id=vda") && it.contains("discard=unmap,detect-zeroes=unmap") })
+                    assertTrue("UEFI args must attach vda.qcow2 bootindex=0", uefiArgs.any { it.contains("drive=vda,bootindex=0") })
+                    assertTrue("UEFI args must attach vdb userdata with discard=unmap", uefiArgs.any { it.contains("id=vdb") && it.contains("discard=unmap,detect-zeroes=unmap") })
+                    assertTrue("UEFI args must attach vdb userdata bootindex=1", uefiArgs.any { it.contains("drive=vdb,bootindex=1") })
+                    assertTrue("Android TCG args must use -cpu max,pauth-impdef=on", uefiArgs.contains("max,pauth-impdef=on"))
+                    assertTrue("UEFI args must attach virtio-gpu-pci", uefiArgs.contains("virtio-gpu-pci"))
+                    assertTrue("UEFI args must attach usb-tablet", uefiArgs.any { it.startsWith("usb-tablet") })
+                }
+            } finally {
+                testEfiVarsQcow.delete()
+            }
+
             val androidConfig = AndroidGuestLaunchConfig(
+                bootProfile = com.droidforge.virtualphone.vm.AndroidBootProfile.DIRECT_KERNEL,
                 kernelPath = fakeKernel.absolutePath,
                 initrdPath = fakeInitrd.absolutePath,
                 systemDiskPath = fakeSystem.absolutePath,
@@ -482,6 +553,7 @@ class QemuNativeInstrumentationTest {
             fakeKernel.delete()
             fakeSystem.delete()
             fakeInitrd.delete()
+            paths.uefiSystemDiskFile.delete()
             paths.userdataDiskFile.delete()
         }
     }
@@ -506,6 +578,9 @@ class QemuNativeInstrumentationTest {
         assertEquals(com.droidforge.virtualphone.vm.VmLifecycleState.BOOTING, engine.currentLifecycleState)
 
         engine.parseLineForBootStage("init: init first stage started", listener)
+        assertEquals(AndroidBootStage.INIT_SECOND_STAGE, engine.currentBootStage)
+
+        engine.parseLineForBootStage("init: starting service 'adbd'...", listener)
         assertEquals(AndroidBootStage.INIT_SECOND_STAGE, engine.currentBootStage)
 
         engine.parseLineForBootStage("SurfaceFlinger is starting...", listener)

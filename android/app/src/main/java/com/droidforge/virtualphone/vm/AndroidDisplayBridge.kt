@@ -11,6 +11,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -21,7 +22,7 @@ data class DisplayStats(
     val framesRendered: Long = 0L,
     val fps: Int = 0,
     val inputPath: String = "IDLE",
-    val lastError: String? = null
+    val lastError: String? = "VM STOPPED"
 )
 
 enum class InputRoute {
@@ -37,13 +38,14 @@ interface DisplayStatsListener {
 class AndroidDisplayBridge(
     private val engine: GuestVmEngine,
     private val vncHost: String = "127.0.0.1",
-    private val vncPort: Int = 5901
+    private val vncPort: Int = GuestVmEngine.ANDROID_VNC_PORT
 ) : SurfaceHolder.Callback {
 
     companion object {
         private const val TAG = "AndroidDisplayBridge"
         const val DEFAULT_GUEST_WIDTH = 720
         const val DEFAULT_GUEST_HEIGHT = 1280
+        private const val SURFACE_FORMAT_RGBX_8888 = 2
 
         // RFB client-to-server message types
         private const val RFB_SET_PIXEL_FORMAT = 0
@@ -57,6 +59,10 @@ class AndroidDisplayBridge(
         private const val RFB_SET_COLOUR_MAP_ENTRIES = 1
         private const val RFB_BELL = 2
         private const val RFB_SERVER_CUT_TEXT = 3
+
+        // Supported RFB encodings
+        private const val ENCODING_RAW = 0
+        private const val ENCODING_DESKTOP_SIZE = -223
 
         private const val MOVE_THROTTLE_MS = 28L
 
@@ -80,15 +86,39 @@ class AndroidDisplayBridge(
                 ' ' -> "spc" to 0x0020
                 '\n' -> "ret" to 0xff0d
                 '\b' -> "backspace" to 0xff08
+                '\t' -> "tab" to 0xff09
                 '.' -> "dot" to 0x002e
                 ',' -> "comma" to 0x002c
                 '-' -> "minus" to 0x002d
                 '/' -> "slash" to 0x002f
+                ';' -> "semicolon" to 0x003b
                 ':' -> "semicolon" to 0x003a
                 '=' -> "equal" to 0x003d
                 '_' -> "minus" to 0x005f
+                '!' -> "1" to 0x0021
+                '@' -> "2" to 0x0040
+                '#' -> "3" to 0x0023
+                '$' -> "4" to 0x0024
+                '%' -> "5" to 0x0025
+                '^' -> "6" to 0x005e
+                '&' -> "7" to 0x0026
+                '*' -> "8" to 0x002a
+                '(' -> "9" to 0x0028
+                ')' -> "0" to 0x0029
+                '+' -> "equal" to 0x002b
+                '?' -> "slash" to 0x003f
+                '\'' -> "apostrophe" to 0x0027
+                '"' -> "apostrophe" to 0x0022
+                '\\' -> "backslash" to 0x005c
+                '|' -> "backslash" to 0x007c
+                '[' -> "bracket_left" to 0x005b
+                ']' -> "bracket_right" to 0x005d
                 else -> if (ch.code in 0x20..0x7e) "spc" to ch.code else null
             }
+        }
+
+        fun needsShiftForAscii(ch: Char): Boolean {
+            return ch in 'A'..'Z' || ch in setOf(':', '_', '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '+', '?', '"', '|', '{', '}', '<', '>', '~')
         }
     }
 
@@ -128,7 +158,7 @@ class AndroidDisplayBridge(
     fun stop() {
         isRunning.set(false)
         closeSocket()
-        updateStats { copy(connected = false, fps = 0, inputPath = "IDLE") }
+        updateStats { copy(connected = false, fps = 0, inputPath = "IDLE", lastError = "VM STOPPED") }
     }
 
     fun release() {
@@ -141,7 +171,7 @@ class AndroidDisplayBridge(
         val attached = engine.attachSurface(holder.surface)
         isSurfaceAttached.set(attached)
         if (attached && guestWidth > 0 && guestHeight > 0) {
-            engine.setSurfaceGeometry(guestWidth, guestHeight, 1)
+            engine.setSurfaceGeometry(guestWidth, guestHeight, SURFACE_FORMAT_RGBX_8888)
         }
         Log.i(TAG, "surfaceCreated: attached=$attached")
         start()
@@ -150,7 +180,7 @@ class AndroidDisplayBridge(
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.i(TAG, "surfaceChanged: format=$format, width=$width, height=$height")
         if (isSurfaceAttached.get() && guestWidth > 0 && guestHeight > 0) {
-            engine.setSurfaceGeometry(guestWidth, guestHeight, 1)
+            engine.setSurfaceGeometry(guestWidth, guestHeight, SURFACE_FORMAT_RGBX_8888)
         }
     }
 
@@ -175,7 +205,7 @@ class AndroidDisplayBridge(
     }
 
     private fun sendRgba8888PixelFormat(output: DataOutputStream) {
-        // Explicit 32bpp little-endian RGBA_8888 matching ANativeWindow WINDOW_FORMAT_RGBA_8888
+        // Explicit 32bpp little-endian RGBX_8888 matching ANativeWindow WINDOW_FORMAT_RGBX_8888
         synchronized(output) {
             output.writeByte(RFB_SET_PIXEL_FORMAT)
             output.writeByte(0) // padding 1
@@ -201,9 +231,9 @@ class AndroidDisplayBridge(
     private fun runDisplayLoop() {
         while (isRunning.get()) {
             if (!engine.isRunning()) {
-                updateStats { copy(connected = false, fps = 0, lastError = "VM engine is offline") }
+                updateStats { copy(connected = false, fps = 0, framesRendered = 0L, lastError = "VM offline") }
                 try {
-                    Thread.sleep(500)
+                    Thread.sleep(450)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -212,44 +242,60 @@ class AndroidDisplayBridge(
 
             var socket: Socket? = null
             try {
-                updateStats { copy(connected = false, lastError = "Connecting to QEMU display on $vncHost:$vncPort...") }
+                updateStats { copy(connected = false, lastError = "Connecting VNC $vncHost:$vncPort...") }
                 socket = Socket()
                 socket.connect(InetSocketAddress(vncHost, vncPort), 3000)
                 socket.tcpNoDelay = true
+                socket.soTimeout = 12000
                 vncSocket = socket
 
                 val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 65536))
                 val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 4096))
                 dataOut = output
 
-                // 1. RFB ProtocolVersion handshake
+                // 1. RFB ProtocolVersion handshake (supports 3.3, 3.7, 3.8)
                 val versionBuf = ByteArray(12)
                 input.readFully(versionBuf)
-                val versionStr = String(versionBuf, Charsets.US_ASCII)
-                if (!versionStr.startsWith("RFB")) {
-                    throw IllegalStateException("Invalid RFB banner: $versionStr")
+                val serverVersion = String(versionBuf, Charsets.US_ASCII)
+                if (!serverVersion.startsWith("RFB ")) {
+                    throw IllegalStateException("Invalid RFB banner: $serverVersion")
                 }
+                val isRfb33 = serverVersion.startsWith("RFB 003.003")
                 output.write(versionBuf)
                 output.flush()
 
                 // 2. RFB Security handshake
-                val numSecTypes = input.readUnsignedByte()
-                if (numSecTypes == 0) {
-                    val reasonLen = input.readInt()
-                    val reasonBytes = ByteArray(reasonLen.coerceIn(0, 4096))
-                    input.readFully(reasonBytes)
-                    throw IllegalStateException("VNC auth failed: ${String(reasonBytes)}")
-                }
-                val secTypes = ByteArray(numSecTypes)
-                input.readFully(secTypes)
-                // Select security type 1 (None)
-                output.writeByte(1)
-                output.flush()
+                if (isRfb33) {
+                    val secType = input.readInt()
+                    if (secType == 0) {
+                        val reasonLen = input.readInt().coerceIn(0, 4096)
+                        val reasonBytes = ByteArray(reasonLen)
+                        input.readFully(reasonBytes)
+                        throw IllegalStateException("VNC 3.3 failed: ${String(reasonBytes)}")
+                    }
+                    if (secType != 1) {
+                        throw IllegalStateException("Unsupported VNC 3.3 security type: $secType")
+                    }
+                } else {
+                    val numSecTypes = input.readUnsignedByte()
+                    if (numSecTypes == 0) {
+                        val reasonLen = input.readInt().coerceIn(0, 4096)
+                        val reasonBytes = ByteArray(reasonLen)
+                        input.readFully(reasonBytes)
+                        throw IllegalStateException("VNC auth failed: ${String(reasonBytes)}")
+                    }
+                    val secTypes = ByteArray(numSecTypes)
+                    input.readFully(secTypes)
+                    if (!secTypes.contains(1.toByte())) {
+                        throw IllegalStateException("QEMU VNC server requires auth (None=1 absent)")
+                    }
+                    output.writeByte(1) // None
+                    output.flush()
 
-                // SecurityResult for RFB >= 3.8
-                val secResult = input.readInt()
-                if (secResult != 0) {
-                    throw IllegalStateException("Security result failed: code=$secResult")
+                    val secResult = input.readInt()
+                    if (secResult != 0) {
+                        throw IllegalStateException("Security result failed: code=$secResult")
+                    }
                 }
 
                 // 3. ClientInit (shared-flag = 1)
@@ -261,8 +307,8 @@ class AndroidDisplayBridge(
                 val sHeight = input.readUnsignedShort()
                 val pixelFormat = ByteArray(16)
                 input.readFully(pixelFormat)
-                val nameLen = input.readInt()
-                val nameBytes = ByteArray(nameLen.coerceIn(0, 4096))
+                val nameLen = input.readInt().coerceIn(0, 4096)
+                val nameBytes = ByteArray(nameLen)
                 input.readFully(nameBytes)
                 val desktopName = String(nameBytes, Charsets.UTF_8)
 
@@ -275,7 +321,7 @@ class AndroidDisplayBridge(
                 }
 
                 if (isSurfaceAttached.get()) {
-                    engine.setSurfaceGeometry(guestWidth, guestHeight, 1)
+                    engine.setSurfaceGeometry(guestWidth, guestHeight, SURFACE_FORMAT_RGBX_8888)
                 }
 
                 Log.i(TAG, "VNC negotiated: $guestWidth x $guestHeight ('$desktopName')")
@@ -284,17 +330,19 @@ class AndroidDisplayBridge(
                         connected = true,
                         guestWidth = this@AndroidDisplayBridge.guestWidth,
                         guestHeight = this@AndroidDisplayBridge.guestHeight,
+                        inputPath = "VNC RFB",
                         lastError = null
                     )
                 }
 
-                // 5. Force exact RGBA_8888 pixel format & Raw encoding
+                // 5. Force little-endian RGBX_8888 & advertise Raw (0) + DesktopSize (-223)
                 sendRgba8888PixelFormat(output)
                 synchronized(output) {
                     output.writeByte(RFB_SET_ENCODINGS)
                     output.writeByte(0) // padding
-                    output.writeShort(1) // 1 encoding
-                    output.writeInt(0) // Raw
+                    output.writeShort(2) // 2 encodings
+                    output.writeInt(ENCODING_RAW)
+                    output.writeInt(ENCODING_DESKTOP_SIZE)
                     output.flush()
                 }
 
@@ -307,10 +355,18 @@ class AndroidDisplayBridge(
 
                 // Main frame receive loop
                 while (isRunning.get() && engine.isRunning()) {
-                    when (val msgType = input.readUnsignedByte()) {
+                    val msgType = try {
+                        input.readUnsignedByte()
+                    } catch (_: SocketTimeoutException) {
+                        requestFramebufferUpdate(output, incremental = false)
+                        continue
+                    }
+
+                    when (msgType) {
                         RFB_FRAMEBUFFER_UPDATE -> {
                             input.readByte() // padding
                             val numRects = input.readUnsignedShort()
+                            var resizeHandled = false
                             for (r in 0 until numRects) {
                                 val rx = input.readUnsignedShort()
                                 val ry = input.readUnsignedShort()
@@ -318,28 +374,70 @@ class AndroidDisplayBridge(
                                 val rh = input.readUnsignedShort()
                                 val encoding = input.readInt()
 
-                                if (encoding == 0) { // Raw encoding
-                                    val rectBytes = rw * rh * 4
-                                    val tempRect = ByteArray(rectBytes)
-                                    input.readFully(tempRect)
-
-                                    val bpp = 4
-                                    val frameStride = guestWidth * bpp
-                                    val rectStride = rw * bpp
-                                    for (row in 0 until rh) {
-                                        val srcOffset = row * rectStride
-                                        val dstOffset = ((ry + row) * frameStride) + (rx * bpp)
-                                        if (dstOffset + rectStride <= rawFrameBuffer.size && srcOffset + rectStride <= tempRect.size) {
-                                            System.arraycopy(tempRect, srcOffset, rawFrameBuffer, dstOffset, rectStride)
+                                when (encoding) {
+                                    ENCODING_DESKTOP_SIZE -> {
+                                        if (rw in 1..4096 && rh in 1..4096) {
+                                            guestWidth = rw
+                                            guestHeight = rh
+                                            val newSize = guestWidth * guestHeight * 4
+                                            if (rawFrameBuffer.size < newSize) {
+                                                rawFrameBuffer = ByteArray(newSize)
+                                            }
+                                            if (isSurfaceAttached.get()) {
+                                                engine.setSurfaceGeometry(guestWidth, guestHeight, SURFACE_FORMAT_RGBX_8888)
+                                            }
+                                            updateStats {
+                                                copy(
+                                                    guestWidth = this@AndroidDisplayBridge.guestWidth,
+                                                    guestHeight = this@AndroidDisplayBridge.guestHeight
+                                                )
+                                            }
+                                            resizeHandled = true
                                         }
                                     }
-                                } else {
-                                    Log.w(TAG, "Unhandled RFB encoding: $encoding")
+                                    ENCODING_RAW -> {
+                                        if (rw !in 1..4096 || rh !in 1..4096) {
+                                            throw IllegalStateException("Invalid RFB RAW rect dimensions: ${rw}x${rh}")
+                                        }
+                                        val rectBytes = rw * rh * 4
+                                        val tempRect = ByteArray(rectBytes)
+                                        input.readFully(tempRect)
+
+                                        // Enforce opaque alpha=0xFF so ANativeWindow RGBX/RGBA compositing never drops dark/zero-alpha scanout
+                                        var idx = 3
+                                        while (idx < tempRect.size) {
+                                            tempRect[idx] = 0xFF.toByte()
+                                            idx += 4
+                                        }
+
+                                        val bpp = 4
+                                        val frameStride = guestWidth * bpp
+                                        val rectStride = rw * bpp
+                                        for (row in 0 until rh) {
+                                            val dstY = ry + row
+                                            if (dstY >= guestHeight) break
+                                            val srcOffset = row * rectStride
+                                            val dstOffset = (dstY * frameStride) + (rx * bpp)
+                                            val safeCopyBytes = minOf(
+                                                rectStride,
+                                                frameStride - (rx * bpp)
+                                            ).coerceAtLeast(0)
+                                            if (safeCopyBytes > 0 &&
+                                                dstOffset >= 0 &&
+                                                dstOffset + safeCopyBytes <= rawFrameBuffer.size &&
+                                                srcOffset + safeCopyBytes <= tempRect.size
+                                            ) {
+                                                System.arraycopy(tempRect, srcOffset, rawFrameBuffer, dstOffset, safeCopyBytes)
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        throw IllegalStateException("Unexpected RFB encoding $encoding")
+                                    }
                                 }
                             }
 
-                            // Push frame to NativeWindow if surface is attached
-                            if (isSurfaceAttached.get()) {
+                            if (!resizeHandled && isSurfaceAttached.get()) {
                                 engine.renderRgbaFrame(rawFrameBuffer, guestWidth, guestHeight)
                             }
 
@@ -351,9 +449,11 @@ class AndroidDisplayBridge(
                                 fpsCounter = 0
                                 lastFpsCalc = now
                                 updateStats { copy(framesRendered = framesCount, fps = currentFps) }
+                            } else if (framesCount == 1L) {
+                                updateStats { copy(framesRendered = 1L) }
                             }
 
-                            requestFramebufferUpdate(output, incremental = true)
+                            requestFramebufferUpdate(output, incremental = !resizeHandled)
                         }
                         RFB_SET_COLOUR_MAP_ENTRIES -> {
                             input.readByte() // padding
@@ -361,9 +461,7 @@ class AndroidDisplayBridge(
                             val numColours = input.readUnsignedShort()
                             input.skipBytes(numColours * 6)
                         }
-                        RFB_BELL -> {
-                            // No extra payload bytes
-                        }
+                        RFB_BELL -> Unit
                         RFB_SERVER_CUT_TEXT -> {
                             input.skipBytes(3) // padding
                             val textLen = input.readInt().coerceAtLeast(0)
@@ -383,7 +481,7 @@ class AndroidDisplayBridge(
             } catch (e: Exception) {
                 if (isRunning.get()) {
                     Log.w(TAG, "Display connection error: ${e.message}")
-                    updateStats { copy(connected = false, lastError = e.message ?: "Display stream disconnected") }
+                    updateStats { copy(connected = false, fps = 0, lastError = e.message ?: "VNC disconnected") }
                 }
             } finally {
                 closeSocket()
@@ -391,7 +489,7 @@ class AndroidDisplayBridge(
 
             if (isRunning.get()) {
                 try {
-                    Thread.sleep(1000)
+                    Thread.sleep(700)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -414,7 +512,7 @@ class AndroidDisplayBridge(
     /**
      * Translates Android touch event (tap, drag, long press, release) into a SINGLE clear QEMU input path:
      * - When VNC RFB stream is connected, uses RFB_POINTER_EVENT exclusively.
-     * - Otherwise falls back to QMP input-send-event for VirtIO Tablet. Never sends both for one event.
+     * - Otherwise falls back to QMP input-send-event. Never sends both for one event.
      */
     fun handleTouchEvent(event: MotionEvent, surfaceWidth: Int, surfaceHeight: Int): Boolean {
         if (surfaceWidth <= 0 || surfaceHeight <= 0) return false
@@ -430,7 +528,9 @@ class AndroidDisplayBridge(
 
         val normX = (event.x / surfaceWidth.toFloat()).coerceIn(0f, 1f)
         val normY = (event.y / surfaceHeight.toFloat()).coerceIn(0f, 1f)
-        val isDown = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)
+        val isDown = (action != MotionEvent.ACTION_UP &&
+            action != MotionEvent.ACTION_CANCEL &&
+            action != MotionEvent.ACTION_OUTSIDE)
 
         inputExecutor.execute {
             val out = dataOut
@@ -479,7 +579,7 @@ class AndroidDisplayBridge(
     /**
      * Injects a key press over ONE path only (VNC RFB when connected & keySym != 0, otherwise QMP qcode).
      */
-    fun sendKeyEvent(qcode: String, keySym: Int = 0) {
+    fun sendKeyEvent(qcode: String, keySym: Int = 0, withShift: Boolean = false) {
         inputExecutor.execute {
             val out = dataOut
             val route = selectSingleInputRoute(
@@ -512,11 +612,23 @@ class AndroidDisplayBridge(
                     }
                 }
                 InputRoute.QMP_VIRTIO -> {
-                    val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
-                    val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
-                    engine.sendQmpCommand("input-send-event", qmpDownArgs)
-                    Thread.sleep(35)
-                    engine.sendQmpCommand("input-send-event", qmpUpArgs)
+                    if (withShift) {
+                        val shiftDown = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"shift"},"down":true}}]}"""
+                        val keyDown = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
+                        val keyUp = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
+                        val shiftUp = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"shift"},"down":false}}]}"""
+                        engine.sendQmpCommand("input-send-event", shiftDown)
+                        engine.sendQmpCommand("input-send-event", keyDown)
+                        Thread.sleep(35)
+                        engine.sendQmpCommand("input-send-event", keyUp)
+                        engine.sendQmpCommand("input-send-event", shiftUp)
+                    } else {
+                        val qmpDownArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":true}}]}"""
+                        val qmpUpArgs = """{"events":[{"type":"key","data":{"key":{"type":"qcode","data":"$qcode"},"down":false}}]}"""
+                        engine.sendQmpCommand("input-send-event", qmpDownArgs)
+                        Thread.sleep(35)
+                        engine.sendQmpCommand("input-send-event", qmpUpArgs)
+                    }
                 }
                 InputRoute.NONE -> Unit
             }
@@ -530,12 +642,12 @@ class AndroidDisplayBridge(
         if (text.isEmpty()) return
         for (ch in text) {
             val mapped = mapAsciiCharToQcodeAndKeySym(ch) ?: continue
-            sendKeyEvent(mapped.first, mapped.second)
+            sendKeyEvent(mapped.first, mapped.second, withShift = needsShiftForAscii(ch))
         }
     }
 
-    // Android Navigation Shortcuts (hardware buttons go via single path cleanly)
-    fun pressBack() = sendKeyEvent("ac_back", 0xff1b)
+    // Android Navigation Shortcuts
+    fun pressBack() = sendKeyEvent("esc", 0xff1b)
     fun pressHome() = sendKeyEvent("ac_home", 0xff50)
     fun pressMenu() = sendKeyEvent("menu", 0xff67)
     fun pressPower() = sendKeyEvent("power", 0)

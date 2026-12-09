@@ -1,10 +1,12 @@
 package com.droidforge.virtualphone.vm
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.Build
 import android.os.Process
+import android.os.StatFs
 import android.util.Log
 import java.io.BufferedReader
 import java.io.File
@@ -19,9 +21,13 @@ enum class GuestOsType {
 }
 
 data class AndroidGuestLaunchConfig(
-    val kernelPath: String,
+    val bootProfile: AndroidBootProfile = AndroidBootProfile.DIRECT_KERNEL,
+    val biosPath: String? = null,
+    val efiVarsPath: String? = null,
+    val uefiSystemDiskPath: String? = null,
+    val kernelPath: String = "",
     val initrdPath: String? = null,
-    val systemDiskPath: String,
+    val systemDiskPath: String = "",
     val systemDiskFormat: String = "raw",
     val vendorDiskPath: String? = null,
     val vendorDiskFormat: String = "raw",
@@ -56,7 +62,8 @@ sealed class QemuBinaryStatus {
 }
 
 enum class VmLifecycleState {
-    OFFLINE,
+    MISSING_FILES,
+    VERIFYING_FILES,
     PREPARING,
     BOOTING,
     RUNNING,
@@ -84,15 +91,115 @@ interface VmEventListener {
     fun onLifecycleStateChanged(state: VmLifecycleState, detail: String) {}
 }
 
+data class AndroidHostCompatibility(
+    val hostAbi: String,
+    val is64BitHost: Boolean,
+    val canLaunch: Boolean,
+    val recommendedRamMb: Int,
+    val totalHostRamMb: Long,
+    val availHostRamMb: Long,
+    val freeStorageBytes: Long,
+    val reason: String
+)
+
 class GuestVmEngine(private val context: Context) {
     companion object {
         private const val TAG = "GuestVmEngine"
-        private const val MAX_ARM32_HOST_RAM_MB = 768
+        const val MAX_ARM32_HOST_RAM_MB = 768
+        const val MIN_ANDROID_ARM64_RAM_MB = 2048
+        const val COMFORTABLE_ANDROID_ARM64_RAM_MB = 3072
+        const val MIN_ANDROID_RUNTIME_FREE_STORAGE_BYTES = 512L * 1024L * 1024L // 512 MB for QCOW2 runtime delta growth + temp sockets
+        const val ANDROID_VNC_PORT = 5901
+        const val ANDROID_VNC_DISPLAY_ARG = "127.0.0.1:1"
         private const val PROMPT_FLUSH_IDLE_MS = 180L
 
-        init {
-            System.loadLibrary("qemu_native_bridge")
+        private val nativeLibLoaded = AtomicBoolean(false)
+
+        private fun ensureNativeLibraryLoaded() {
+            if (nativeLibLoaded.compareAndSet(false, true)) {
+                System.loadLibrary("qemu_native_bridge")
+            }
         }
+
+        fun evaluateAndroidHostCompatibilityMetrics(
+            hostAbi: String,
+            is64BitHost: Boolean,
+            totalHostRamMb: Long,
+            availHostRamMb: Long,
+            lowMemory: Boolean,
+            freeStorageBytes: Long,
+            requiredMinRamMb: Int = MIN_ANDROID_ARM64_RAM_MB,
+            requiredMinStorageBytes: Long = MIN_ANDROID_RUNTIME_FREE_STORAGE_BYTES
+        ): AndroidHostCompatibility {
+            if (!is64BitHost) {
+                return AndroidHostCompatibility(
+                    hostAbi = hostAbi,
+                    is64BitHost = false,
+                    canLaunch = false,
+                    recommendedRamMb = 0,
+                    totalHostRamMb = totalHostRamMb,
+                    availHostRamMb = availHostRamMb,
+                    freeStorageBytes = freeStorageBytes,
+                    reason = "LineageOS 24.0 ARM64 requires >= ${requiredMinRamMb} MB RAM & arm64-v8a (64-bit userspace); " +
+                        "$hostAbi (32-bit userspace) caps QEMU 9.1 at $MAX_ARM32_HOST_RAM_MB MB & tcg,thread=single."
+                )
+            }
+            if (freeStorageBytes in 0L until requiredMinStorageBytes) {
+                return AndroidHostCompatibility(
+                    hostAbi = hostAbi,
+                    is64BitHost = true,
+                    canLaunch = false,
+                    recommendedRamMb = 0,
+                    totalHostRamMb = totalHostRamMb,
+                    availHostRamMb = availHostRamMb,
+                    freeStorageBytes = freeStorageBytes,
+                    reason = "Insufficient free storage (${DiskImageManager.formatBytes(freeStorageBytes)} free; need >= ${DiskImageManager.formatBytes(requiredMinStorageBytes)} for QCOW2 delta growth & QMP)."
+                )
+            }
+            if (totalHostRamMb in 1L until requiredMinRamMb.toLong()) {
+                return AndroidHostCompatibility(
+                    hostAbi = hostAbi,
+                    is64BitHost = true,
+                    canLaunch = false,
+                    recommendedRamMb = 0,
+                    totalHostRamMb = totalHostRamMb,
+                    availHostRamMb = availHostRamMb,
+                    freeStorageBytes = freeStorageBytes,
+                    reason = "Host physical RAM (${totalHostRamMb} MB) is below LineageOS 24.0 ARM64 minimum (${requiredMinRamMb} MB)."
+                )
+            }
+            if (lowMemory || (availHostRamMb in 1L until 768L)) {
+                return AndroidHostCompatibility(
+                    hostAbi = hostAbi,
+                    is64BitHost = true,
+                    canLaunch = false,
+                    recommendedRamMb = 0,
+                    totalHostRamMb = totalHostRamMb,
+                    availHostRamMb = availHostRamMb,
+                    freeStorageBytes = freeStorageBytes,
+                    reason = "Host available RAM too low (${availHostRamMb} MB free, lowMemory=$lowMemory) to allocate ${requiredMinRamMb} MB guest RAM safely."
+                )
+            }
+            val selectedRam = if (totalHostRamMb >= 6144L && availHostRamMb >= 3840L) {
+                maxOf(COMFORTABLE_ANDROID_ARM64_RAM_MB, requiredMinRamMb)
+            } else {
+                requiredMinRamMb
+            }
+            return AndroidHostCompatibility(
+                hostAbi = hostAbi,
+                is64BitHost = true,
+                canLaunch = true,
+                recommendedRamMb = selectedRam,
+                totalHostRamMb = totalHostRamMb,
+                availHostRamMb = availHostRamMb,
+                freeStorageBytes = freeStorageBytes,
+                reason = "ARM64 host compatible: ${selectedRam} MB guest RAM (host ${availHostRamMb} MB free / ${totalHostRamMb} MB total), tcg,thread=multi."
+            )
+        }
+    }
+
+    init {
+        ensureNativeLibraryLoaded()
     }
 
     private external fun nativeFileExistsExecutable(path: String): Boolean
@@ -110,7 +217,7 @@ class GuestVmEngine(private val context: Context) {
 
     fun attachSurface(surface: android.view.Surface): Boolean = nativeAttachSurface(surface)
     fun detachSurface() = nativeDetachSurface()
-    fun setSurfaceGeometry(width: Int, height: Int, format: Int = 1): Boolean = nativeSetSurfaceGeometry(width, height, format)
+    fun setSurfaceGeometry(width: Int, height: Int, format: Int = 2): Boolean = nativeSetSurfaceGeometry(width, height, format)
     fun renderRgbaFrame(frameData: ByteArray, width: Int, height: Int): Boolean = nativeRenderRgbaFrame(frameData, width, height)
 
     @Volatile
@@ -118,7 +225,7 @@ class GuestVmEngine(private val context: Context) {
         private set
 
     @Volatile
-    var currentLifecycleState: VmLifecycleState = VmLifecycleState.OFFLINE
+    var currentLifecycleState: VmLifecycleState = VmLifecycleState.STOPPED
         private set
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -140,6 +247,62 @@ class GuestVmEngine(private val context: Context) {
     fun getRuntimeAbi(): String = if (isHost64Bit()) "arm64-v8a" else "armeabi-v7a"
 
     fun getSupportedAbisSummary(): String = Build.SUPPORTED_ABIS.joinToString(", ")
+
+    fun evaluateAndroidHostCompatibility(
+        requiredMinRamMb: Int = MIN_ANDROID_ARM64_RAM_MB,
+        requiredMinStorageBytes: Long = MIN_ANDROID_RUNTIME_FREE_STORAGE_BYTES,
+        storageDir: File? = File(context.filesDir, AndroidGuestManager.ANDROID_SUBDIR)
+    ): AndroidHostCompatibility {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        var totalMb = 0L
+        var availMb = 0L
+        var lowMem = false
+        if (am != null) {
+            am.getMemoryInfo(memInfo)
+            totalMb = memInfo.totalMem / (1024L * 1024L)
+            availMb = memInfo.availMem / (1024L * 1024L)
+            lowMem = memInfo.lowMemory
+        }
+        val checkDir = storageDir?.takeIf { it.exists() } ?: context.filesDir
+        val freeStorage = try {
+            StatFs(checkDir.absolutePath).availableBytes
+        } catch (_: Exception) {
+            0L
+        }
+        return evaluateAndroidHostCompatibilityMetrics(
+            hostAbi = getRuntimeAbi(),
+            is64BitHost = isHost64Bit(),
+            totalHostRamMb = totalMb,
+            availHostRamMb = availMb,
+            lowMemory = lowMem,
+            freeStorageBytes = freeStorage,
+            requiredMinRamMb = requiredMinRamMb,
+            requiredMinStorageBytes = requiredMinStorageBytes
+        )
+    }
+
+    fun isQcow2FileHeader(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 72L) return false
+        return try {
+            java.io.FileInputStream(file).use { fis ->
+                val hdr = ByteArray(4)
+                var acc = 0
+                while (acc < 4) {
+                    val n = fis.read(hdr, acc, 4 - acc)
+                    if (n <= 0) break
+                    acc += n
+                }
+                acc == 4 &&
+                    hdr[0] == 'Q'.code.toByte() &&
+                    hdr[1] == 'F'.code.toByte() &&
+                    hdr[2] == 'I'.code.toByte() &&
+                    hdr[3] == 0xFB.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun getNativeQemuBinaryPath(): String {
         return File(context.applicationInfo.nativeLibraryDir, "libqemu-system-aarch64.so").absolutePath
@@ -214,6 +377,25 @@ class GuestVmEngine(private val context: Context) {
         }
     }
 
+    fun convertDiskImage(inputPath: String, outputPath: String, outFormat: String = "raw"): Pair<Boolean, String> {
+        val qemuImg = getNativeQemuImgPath()
+        if (!nativeFileExistsExecutable(qemuImg)) {
+            return false to "libqemu-img.so not found or not executable at $qemuImg"
+        }
+        return try {
+            val pb = ProcessBuilder(qemuImg, "convert", "-O", outFormat, inputPath, outputPath)
+                .redirectErrorStream(true)
+            pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
+            pb.environment()["HOME"] = context.filesDir.absolutePath
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            (code == 0) to out.ifBlank { "qemu-img convert exited with code $code" }
+        } catch (e: Exception) {
+            false to (e.message ?: "qemu-img convert execution failed")
+        }
+    }
+
     fun buildQemuArguments(config: VmLaunchConfig): Array<String> {
         val args = mutableListOf<String>()
         val host64Bit = isHost64Bit()
@@ -229,7 +411,9 @@ class GuestVmEngine(private val context: Context) {
             // QEMU 9.1.0 rejects -accel tcg,thread=multi on 32-bit hosts running 64-bit guests (TCG_OVERSIZED_GUEST)
             val tcgThreadMode = if (host64Bit) "multi" else "single"
             args += listOf("-accel", "tcg,thread=$tcgThreadMode")
-            args += listOf("-cpu", "cortex-a57")
+            // Upstream LineageOS 24.0 QEMU TCG uses -cpu max,pauth-impdef=on; keep Ubuntu on cortex-a57 untouched
+            val tcgCpu = if (config.osType == GuestOsType.ANDROID) "max,pauth-impdef=on" else "cortex-a57"
+            args += listOf("-cpu", tcgCpu)
         }
 
         val effectiveCores = config.cpuCores.coerceIn(1, 8)
@@ -243,7 +427,7 @@ class GuestVmEngine(private val context: Context) {
         args += listOf("-m", "${effectiveRamMb}M")
         if (config.osType == GuestOsType.ANDROID) {
             args += listOf("-display", "none")
-            args += listOf("-vnc", "127.0.0.1:1")
+            args += listOf("-vnc", ANDROID_VNC_DISPLAY_ARG)
         } else {
             args += listOf("-nographic")
         }
@@ -253,48 +437,92 @@ class GuestVmEngine(private val context: Context) {
 
         if (config.osType == GuestOsType.ANDROID && config.androidConfig != null) {
             val android = config.androidConfig
-            args += listOf("-kernel", android.kernelPath)
-            if (!android.initrdPath.isNullOrBlank() && File(android.initrdPath).exists()) {
-                args += listOf("-initrd", android.initrdPath)
-            }
-            if (!android.dtbPath.isNullOrBlank() && File(android.dtbPath).exists()) {
-                args += listOf("-dtb", android.dtbPath)
-            }
-            if (android.kernelAppend.isNotBlank()) {
-                args += listOf("-append", android.kernelAppend)
-            }
+            if (android.bootProfile == AndroidBootProfile.UEFI_DISK) {
+                // LineageOS 24.0 QEMU ARM64 (virtio_arm64only) UEFI GPT boot layout
+                if (!android.biosPath.isNullOrBlank() && File(android.biosPath).exists()) {
+                    args += listOf("-drive", "if=pflash,unit=0,file=${android.biosPath},file.locking=off,format=raw,readonly=on")
+                }
+                if (!android.efiVarsPath.isNullOrBlank() && File(android.efiVarsPath).exists()) {
+                    val varsFile = File(android.efiVarsPath)
+                    val varsFormat = if (isQcow2FileHeader(varsFile)) "qcow2" else "raw"
+                    args += listOf("-drive", "if=pflash,unit=1,file=${android.efiVarsPath},format=$varsFormat")
+                }
+                if (!android.uefiSystemDiskPath.isNullOrBlank()) {
+                    args += listOf(
+                        "-drive", "if=none,id=vda,file=${android.uefiSystemDiskPath},format=qcow2,discard=unmap,detect-zeroes=unmap",
+                        "-device", "virtio-blk-pci,drive=vda,bootindex=0"
+                    )
+                }
+                if (!android.userdataDiskPath.isNullOrBlank() && File(android.userdataDiskPath).exists()) {
+                    args += listOf(
+                        "-drive", "if=none,id=vdb,file=${android.userdataDiskPath},format=qcow2,discard=unmap,detect-zeroes=unmap",
+                        "-device", "virtio-blk-pci,drive=vdb,bootindex=1"
+                    )
+                }
+                if (android.systemDiskPath.isNotBlank() && File(android.systemDiskPath).exists()) {
+                    args += listOf(
+                        "-drive", "if=none,id=vdc,file=${android.systemDiskPath},format=${android.systemDiskFormat}",
+                        "-device", "virtio-blk-pci,drive=vdc"
+                    )
+                }
+                if (android.enableVirtioGpu) {
+                    args += listOf("-device", "virtio-gpu-pci")
+                }
+                if (android.enableVirtioInput) {
+                    // USB XHCI + HID works across UEFI GOP, GRUB boot menu, Linux kernel, and Android
+                    args += listOf(
+                        "-device", "qemu-xhci,id=usb-bus",
+                        "-device", "usb-tablet,bus=usb-bus.0",
+                        "-device", "usb-kbd,bus=usb-bus.0"
+                    )
+                }
+                args += listOf("-device", "virtio-rng-pci", "-device", "virtio-serial")
+            } else {
+                // Direct Linux ARM64 Image + raw/qcow2 partitions
+                args += listOf("-kernel", android.kernelPath)
+                if (!android.initrdPath.isNullOrBlank() && File(android.initrdPath).exists()) {
+                    args += listOf("-initrd", android.initrdPath)
+                }
+                if (!android.dtbPath.isNullOrBlank() && File(android.dtbPath).exists()) {
+                    args += listOf("-dtb", android.dtbPath)
+                }
+                if (android.kernelAppend.isNotBlank()) {
+                    args += listOf("-append", android.kernelAppend)
+                }
 
-            args += listOf(
-                "-drive", "if=none,id=sys0,file=${android.systemDiskPath},format=${android.systemDiskFormat},readonly=on",
-                "-device", "virtio-blk-pci,drive=sys0,bootindex=1"
-            )
-
-            if (!android.vendorDiskPath.isNullOrBlank() && File(android.vendorDiskPath).exists()) {
                 args += listOf(
-                    "-drive", "if=none,id=ven0,file=${android.vendorDiskPath},format=${android.vendorDiskFormat},readonly=on",
-                    "-device", "virtio-blk-pci,drive=ven0"
+                    "-drive", "if=none,id=sys0,file=${android.systemDiskPath},format=${android.systemDiskFormat},readonly=on",
+                    "-device", "virtio-blk-pci,drive=sys0,bootindex=1"
                 )
-            }
 
-            if (!android.userdataDiskPath.isNullOrBlank() && File(android.userdataDiskPath).exists()) {
-                args += listOf(
-                    "-drive", "if=none,id=data0,file=${android.userdataDiskPath},format=qcow2",
-                    "-device", "virtio-blk-pci,drive=data0"
-                )
-            }
+                if (!android.vendorDiskPath.isNullOrBlank() && File(android.vendorDiskPath).exists()) {
+                    args += listOf(
+                        "-drive", "if=none,id=ven0,file=${android.vendorDiskPath},format=${android.vendorDiskFormat},readonly=on",
+                        "-device", "virtio-blk-pci,drive=ven0"
+                    )
+                }
 
-            if (android.enableVirtioGpu) {
-                args += listOf("-device", "virtio-gpu-pci")
-            }
+                if (!android.userdataDiskPath.isNullOrBlank() && File(android.userdataDiskPath).exists()) {
+                    args += listOf(
+                        "-drive", "if=none,id=data0,file=${android.userdataDiskPath},format=qcow2",
+                        "-device", "virtio-blk-pci,drive=data0"
+                    )
+                }
 
-            if (android.enableVirtioInput) {
-                args += listOf(
-                    "-device", "virtio-tablet-pci",
-                    "-device", "virtio-keyboard-pci"
-                )
+                if (android.enableVirtioGpu) {
+                    args += listOf("-device", "virtio-gpu-pci")
+                }
+
+                if (android.enableVirtioInput) {
+                    args += listOf(
+                        "-device", "virtio-tablet-pci",
+                        "-device", "virtio-keyboard-pci",
+                        "-device", "virtio-rng-pci"
+                    )
+                }
             }
         } else {
-            // Ubuntu Guest profile
+            // Ubuntu Guest profile (preserved unchanged)
             if (!config.biosPath.isNullOrBlank() && File(config.biosPath).exists()) {
                 args += listOf("-bios", config.biosPath)
             }
@@ -323,8 +551,13 @@ class GuestVmEngine(private val context: Context) {
         }
 
         if (config.enableNetworking) {
+            val netdevSpec = if (config.osType == GuestOsType.ANDROID) {
+                "user,id=net0,hostfwd=tcp:127.0.0.1:5555-:5555,hostfwd=tcp:127.0.0.1:5554-:5554"
+            } else {
+                "user,id=net0"
+            }
             args += listOf(
-                "-netdev", "user,id=net0",
+                "-netdev", netdevSpec,
                 "-device", "virtio-net-pci,netdev=net0,romfile="
             )
         }
@@ -333,7 +566,7 @@ class GuestVmEngine(private val context: Context) {
     }
 
     fun startVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
-        updateLifecycle(VmLifecycleState.PREPARING, "Validating QEMU binary and guest images...", listener)
+        updateLifecycle(VmLifecycleState.VERIFYING_FILES, "Verifying QEMU binary and guest images...", listener)
         val qemuBin = getNativeQemuBinaryPath()
         if (!nativeFileExistsExecutable(qemuBin)) {
             val err = "ERROR: Compiled QEMU binary missing or non-executable at $qemuBin"
@@ -348,75 +581,130 @@ class GuestVmEngine(private val context: Context) {
             if (android == null) {
                 val err = "ERROR: Android launch configuration is missing."
                 listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
                 listener.onStateChanged(false, -1, -20)
                 return -20
             }
             val androidManager = AndroidGuestManager(context)
-            val kernelFile = File(android.kernelPath)
-            if (!kernelFile.exists() || kernelFile.length() <= 0L) {
-                val err = "ERROR: Android kernel (Image) not found at ${android.kernelPath}"
-                listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                listener.onStateChanged(false, -1, -21)
-                return -21
-            }
-            val kernelCheck = androidManager.validateComponentFile(kernelFile, AndroidComponentType.KERNEL)
-            if (!kernelCheck.valid) {
-                val err = "ERROR: Incompatible Android kernel (${kernelFile.name}): ${kernelCheck.reason}"
-                listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                listener.onStateChanged(false, -1, -24)
-                return -24
-            }
 
-            val systemFile = File(android.systemDiskPath)
-            if (!systemFile.exists() || systemFile.length() <= 0L) {
-                val err = "ERROR: Android system partition not found at ${android.systemDiskPath}"
-                listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                listener.onStateChanged(false, -1, -22)
-                return -22
-            }
-            val sysCheck = androidManager.validateComponentFile(systemFile, AndroidComponentType.SYSTEM)
-            if (!sysCheck.valid) {
-                val err = "ERROR: Incompatible Android system image (${systemFile.name}): ${sysCheck.reason}"
-                listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                listener.onStateChanged(false, -1, -25)
-                return -25
-            }
-
-            if (!android.initrdPath.isNullOrBlank()) {
-                val initrdCheck = androidManager.validateComponentFile(File(android.initrdPath), AndroidComponentType.INITRD)
-                if (!initrdCheck.valid) {
-                    val err = "ERROR: Incompatible Android ramdisk: ${initrdCheck.reason}"
+            if (android.bootProfile == AndroidBootProfile.UEFI_DISK) {
+                val biosPath = android.biosPath
+                if (biosPath.isNullOrBlank() || !File(biosPath).exists() || File(biosPath).length() < 1024L * 1024L) {
+                    val err = "ERROR: UEFI firmware edk2-aarch64-code.fd missing for LineageOS UEFI boot."
                     listener.onOutput(err, true)
-                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                    listener.onStateChanged(false, -1, -26)
-                    return -26
+                    updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
+                    listener.onStateChanged(false, -1, -30)
+                    return -30
                 }
-            }
-
-            if (!android.vendorDiskPath.isNullOrBlank()) {
-                val vendorCheck = androidManager.validateComponentFile(File(android.vendorDiskPath), AndroidComponentType.VENDOR)
-                if (!vendorCheck.valid) {
-                    val err = "ERROR: Incompatible Android vendor image: ${vendorCheck.reason}"
+                val vdaPath = android.uefiSystemDiskPath
+                if (vdaPath.isNullOrBlank() || !File(vdaPath).exists() || File(vdaPath).length() <= 0L) {
+                    val err = "ERROR: LineageOS system disk vda.qcow2 missing."
                     listener.onOutput(err, true)
-                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                    listener.onStateChanged(false, -1, -27)
-                    return -27
+                    updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
+                    listener.onStateChanged(false, -1, -31)
+                    return -31
                 }
-            }
-
-            if (!android.dtbPath.isNullOrBlank()) {
-                val dtbCheck = androidManager.validateComponentFile(File(android.dtbPath), AndroidComponentType.DTB)
-                if (!dtbCheck.valid) {
-                    val err = "ERROR: Incompatible DTB file: ${dtbCheck.reason}"
+                val vdaCheck = androidManager.validateComponentFile(File(vdaPath), AndroidComponentType.UEFI_SYSTEM_DISK)
+                if (!vdaCheck.valid) {
+                    val err = "ERROR: Incompatible LineageOS disk vda.qcow2: ${vdaCheck.reason}"
                     listener.onOutput(err, true)
                     updateLifecycle(VmLifecycleState.ERROR, err, listener)
-                    listener.onStateChanged(false, -1, -28)
-                    return -28
+                    listener.onStateChanged(false, -1, -32)
+                    return -32
+                }
+                if (!android.efiVarsPath.isNullOrBlank() && File(android.efiVarsPath).exists()) {
+                    val varsFile = File(android.efiVarsPath)
+                    val varsCheck = androidManager.validateComponentFile(varsFile, AndroidComponentType.EFI_VARS)
+                    if (!varsCheck.valid) {
+                        val err = "ERROR: Invalid UEFI NVRAM file efi_vars.fd: ${varsCheck.reason}"
+                        listener.onOutput(err, true)
+                        updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                        listener.onStateChanged(false, -1, -33)
+                        return -33
+                    }
+                    if (!isQcow2FileHeader(varsFile) && varsFile.length() < AndroidGuestManager.PFLASH_TOTAL_BYTES) {
+                        val alignRes = androidManager.alignRawEfiVarsToPflashSize(varsFile)
+                        if (alignRes.isSuccess) {
+                            listener.onOutput("[UEFI] Padded raw efi_vars.fd to 64 MB pflash bank size.", false)
+                        }
+                    }
+                }
+                if (android.systemDiskPath.isNotBlank() && File(android.systemDiskPath).exists()) {
+                    val gsiCheck = androidManager.validateComponentFile(File(android.systemDiskPath), AndroidComponentType.SYSTEM)
+                    if (!gsiCheck.valid) {
+                        val err = "ERROR: Incompatible GSI system.img: ${gsiCheck.reason}"
+                        listener.onOutput(err, true)
+                        updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                        listener.onStateChanged(false, -1, -25)
+                        return -25
+                    }
+                }
+            } else {
+                val kernelFile = File(android.kernelPath)
+                if (android.kernelPath.isBlank() || !kernelFile.exists() || kernelFile.length() <= 0L) {
+                    val err = "ERROR: Android kernel (Image) not found at ${android.kernelPath}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
+                    listener.onStateChanged(false, -1, -21)
+                    return -21
+                }
+                val kernelCheck = androidManager.validateComponentFile(kernelFile, AndroidComponentType.KERNEL)
+                if (!kernelCheck.valid) {
+                    val err = "ERROR: Incompatible Android kernel (${kernelFile.name}): ${kernelCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -24)
+                    return -24
+                }
+
+                val systemFile = File(android.systemDiskPath)
+                if (android.systemDiskPath.isBlank() || !systemFile.exists() || systemFile.length() <= 0L) {
+                    val err = "ERROR: Android system partition not found at ${android.systemDiskPath}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
+                    listener.onStateChanged(false, -1, -22)
+                    return -22
+                }
+                val sysCheck = androidManager.validateComponentFile(systemFile, AndroidComponentType.SYSTEM)
+                if (!sysCheck.valid) {
+                    val err = "ERROR: Incompatible Android system image (${systemFile.name}): ${sysCheck.reason}"
+                    listener.onOutput(err, true)
+                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    listener.onStateChanged(false, -1, -25)
+                    return -25
+                }
+
+                if (!android.initrdPath.isNullOrBlank()) {
+                    val initrdCheck = androidManager.validateComponentFile(File(android.initrdPath), AndroidComponentType.INITRD)
+                    if (!initrdCheck.valid) {
+                        val err = "ERROR: Incompatible Android ramdisk: ${initrdCheck.reason}"
+                        listener.onOutput(err, true)
+                        updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                        listener.onStateChanged(false, -1, -26)
+                        return -26
+                    }
+                }
+
+                if (!android.vendorDiskPath.isNullOrBlank()) {
+                    val vendorCheck = androidManager.validateComponentFile(File(android.vendorDiskPath), AndroidComponentType.VENDOR)
+                    if (!vendorCheck.valid) {
+                        val err = "ERROR: Incompatible Android vendor image: ${vendorCheck.reason}"
+                        listener.onOutput(err, true)
+                        updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                        listener.onStateChanged(false, -1, -27)
+                        return -27
+                    }
+                }
+
+                if (!android.dtbPath.isNullOrBlank()) {
+                    val dtbCheck = androidManager.validateComponentFile(File(android.dtbPath), AndroidComponentType.DTB)
+                    if (!dtbCheck.valid) {
+                        val err = "ERROR: Incompatible DTB file: ${dtbCheck.reason}"
+                        listener.onOutput(err, true)
+                        updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                        listener.onStateChanged(false, -1, -28)
+                        return -28
+                    }
                 }
             }
 
@@ -425,7 +713,7 @@ class GuestVmEngine(private val context: Context) {
                 if (!userdataFile.exists() || userdataFile.length() <= 0L) {
                     val err = "ERROR: Android userdata disk not found at ${android.userdataDiskPath}. Tap 'Initialize Userdata' first."
                     listener.onOutput(err, true)
-                    updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                    updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
                     listener.onStateChanged(false, -1, -23)
                     return -23
                 }
@@ -446,12 +734,25 @@ class GuestVmEngine(private val context: Context) {
                     return -23
                 }
             }
+
+            val hostCompat = evaluateAndroidHostCompatibility(
+                requiredMinRamMb = config.ramMb.coerceAtLeast(MIN_ANDROID_ARM64_RAM_MB),
+                requiredMinStorageBytes = MIN_ANDROID_RUNTIME_FREE_STORAGE_BYTES,
+                storageDir = File(context.filesDir, AndroidGuestManager.ANDROID_SUBDIR)
+            )
+            if (!hostCompat.canLaunch) {
+                val err = "ERROR: ${hostCompat.reason}"
+                listener.onOutput(err, true)
+                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                listener.onStateChanged(false, -1, -34)
+                return -34
+            }
         } else {
-            // Ubuntu Guest validation
+            // Ubuntu Guest validation (preserved intact)
             if (config.diskPath.isBlank()) {
                 val err = "ERROR: Guest disk image not configured. Tap 'Import Ubuntu Disk' or 'Download Ubuntu ARM64' first."
                 listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
                 listener.onStateChanged(false, -1, -10)
                 return -10
             }
@@ -460,7 +761,7 @@ class GuestVmEngine(private val context: Context) {
             if (!diskFile.exists() || !diskFile.isFile) {
                 val err = "ERROR: Guest disk image not found at ${config.diskPath}"
                 listener.onOutput(err, true)
-                updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                updateLifecycle(VmLifecycleState.MISSING_FILES, err, listener)
                 listener.onStateChanged(false, -1, -10)
                 return -10
             }
@@ -489,6 +790,7 @@ class GuestVmEngine(private val context: Context) {
             }
         }
 
+        updateLifecycle(VmLifecycleState.PREPARING, "Preparing QEMU 9.1 sockets and runtime arguments...", listener)
         val qmpSocket = File(getQmpSocketPath())
         if (qmpSocket.exists()) qmpSocket.delete()
 
@@ -498,6 +800,13 @@ class GuestVmEngine(private val context: Context) {
                 "[HOST] 32-bit ${getRuntimeAbi()} userspace (ABIs: ${getSupportedAbisSummary()}): using TCG thread=single, RAM capped at ${clamped}M.",
                 false
             )
+            if (config.osType == GuestOsType.ANDROID) {
+                listener.onOutput(
+                    "[WARN] Host ABI armeabi-v7a (32-bit userspace) caps QEMU 9.1 at ${clamped}M RAM & tcg,thread=single; " +
+                        "LineageOS 24.0 ARM64 upstream requires >= 2048M RAM (arm64-v8a) and is expected to OOM/stall under 768M.",
+                    true
+                )
+            }
         }
 
         val args = buildQemuArguments(config)
@@ -521,12 +830,11 @@ class GuestVmEngine(private val context: Context) {
         currentPid = pid
         if (nativeIsProcessAlive(pid)) {
             currentBootStage = AndroidBootStage.STARTING_QEMU
-            updateLifecycle(VmLifecycleState.BOOTING, "QEMU pid=$pid started; awaiting guest kernel/boot proof", listener)
+            updateLifecycle(VmLifecycleState.BOOTING, "QEMU pid=$pid started; awaiting guest kernel/boot completion", listener)
             listener.onBootStageChanged(AndroidBootStage.STARTING_QEMU, "QEMU pid=$pid alive")
             listener.onStateChanged(true, pid, null)
             startProcessMonitor(pid, listener)
         } else {
-            // Drain any immediate execve/QEMU stderr before reporting exit
             val errOut = StringBuilder()
             val outRem = StringBuilder()
             drainStreams(listener, outRem, errOut)
@@ -547,11 +855,45 @@ class GuestVmEngine(private val context: Context) {
     fun parseLineForBootStage(line: String, listener: VmEventListener) {
         val curr = currentBootStage
         val newStage = when {
-            line.contains("Kernel panic") || line.contains("Internal error: Oops") || line.contains("init: Failed to") -> AndroidBootStage.BOOT_FAILED
-            line.contains("boot_completed") || line.contains("sys.boot_completed=1") || line.contains("ActivityManager: Displayed") || line.contains("virt:/") || line.contains("login:") -> AndroidBootStage.SYSTEM_READY
-            line.contains("SurfaceFlinger") || line.contains("virtio_gpu") || line.contains("hwcomposer") -> AndroidBootStage.GRAPHICS_ACTIVE
-            line.contains("init: init first stage") || line.contains("init: init second stage") || line.contains("init: Loaded") -> AndroidBootStage.INIT_SECOND_STAGE
-            line.contains("Booting Linux on physical CPU") || line.contains("Linux version") || line.contains("[    0.000000]") -> AndroidBootStage.KERNEL_BOOTING
+            line.contains("Kernel panic") ||
+                line.contains("Internal error: Oops") ||
+                line.contains("init: Failed to") ||
+                line.contains("Unable to mount root fs") ||
+                line.contains("VFS: Cannot open root device") ||
+                line.contains("BdsDxe: failed to load Boot") ->
+                AndroidBootStage.BOOT_FAILED
+
+            line.contains("sys.boot_completed=1") ||
+                line.contains("[sys.boot_completed]: [1]") ||
+                line.contains("dev.bootcomplete=1") ||
+                line.contains("ActivityManager: Displayed") ||
+                line.contains("SystemServer: Boot complete") ||
+                line.contains("virtio_arm64:/") ||
+                line.contains("virt:/") ||
+                line.contains("console:/") ||
+                line.contains("login:") ->
+                AndroidBootStage.SYSTEM_READY
+
+            line.contains("SurfaceFlinger") ||
+                line.contains("virtio_gpu") ||
+                line.contains("drm_hwcomposer") ||
+                line.contains("hwcomposer") ||
+                line.contains("fb0:") ->
+                AndroidBootStage.GRAPHICS_ACTIVE
+
+            line.contains("init: init first stage") ||
+                line.contains("init: init second stage") ||
+                line.contains("init: Loaded") ||
+                line.contains("init: starting service") ->
+                AndroidBootStage.INIT_SECOND_STAGE
+
+            line.contains("Booting Linux on physical CPU") ||
+                line.contains("Linux version ") ||
+                line.contains("[    0.000000]") ||
+                line.contains("EFI stub: Booting Linux Kernel") ||
+                line.contains("GNU GRUB") ->
+                AndroidBootStage.KERNEL_BOOTING
+
             else -> null
         }
         if (newStage != null && (newStage == AndroidBootStage.BOOT_FAILED || newStage.ordinal > curr.ordinal)) {
