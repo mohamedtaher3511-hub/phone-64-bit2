@@ -163,11 +163,34 @@ class DualOsVmUnitTest {
         // Test safe alignment of raw EFI vars to QEMU 64MB pflash bank size
         val tempRawEfi = File.createTempFile("efi-raw-align-", ".fd")
         try {
+            // Case 1: RAW file smaller than PFlash (e.g. 64 KB -> padded to 64 MB)
             tempRawEfi.writeBytes(ByteArray(64 * 1024))
             val alignRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(tempRawEfi)
             assertTrue("Raw EFI vars padding should succeed: ${alignRes.exceptionOrNull()?.message}", alignRes.isSuccess)
             assertEquals(64L * 1024L * 1024L, tempRawEfi.length())
             assertTrue(AndroidGuestManager.validateEfiVarsSize(tempRawEfi.length()).valid)
+
+            // Case 2: RAW file already at required PFlash size (64 MB -> success, remains unchanged)
+            val alreadyPaddedRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(tempRawEfi)
+            assertTrue(alreadyPaddedRes.isSuccess)
+            assertEquals(64L * 1024L * 1024L, tempRawEfi.length())
+
+            // Case 3: RAW file exceeds maximum capacity (e.g. 64 MB + 4096 bytes -> fails with IllegalArgumentException)
+            val oversizedFile = File.createTempFile("efi-oversized-", ".fd")
+            try {
+                java.io.RandomAccessFile(oversizedFile, "rw").use { it.setLength(64L * 1024L * 1024L + 4096L) }
+                val overRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(oversizedFile)
+                assertTrue("Oversized EFI vars must fail", overRes.isFailure)
+                assertTrue(overRes.exceptionOrNull() is IllegalArgumentException)
+            } finally {
+                oversizedFile.delete()
+            }
+
+            // Case 4: Expansion or write failure (e.g. missing / non-existent file -> fails with IOException)
+            val missingFile = File(tempRawEfi.parentFile, "non-existent-efi-" + System.currentTimeMillis() + ".fd")
+            val missingRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(missingFile)
+            assertTrue("Missing file must fail", missingRes.isFailure)
+            assertTrue(missingRes.exceptionOrNull() is java.io.IOException)
         } finally {
             tempRawEfi.delete()
         }

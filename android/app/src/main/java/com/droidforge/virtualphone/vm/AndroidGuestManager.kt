@@ -769,6 +769,10 @@ class AndroidGuestManager(private val context: Context) {
         }
     }
 
+    fun alignRawEfiVarsToPflashSize(rawFile: File): Result<Long> {
+        return Companion.alignRawEfiVarsToPflashSize(rawFile)
+    }
+
     fun validateComponentFile(file: File, type: AndroidComponentType): AndroidComponentValidation {
         if (!file.exists() || !file.isFile || !file.canRead()) {
             return AndroidComponentValidation(false, "Missing", "${type.fileName} is missing or unreadable.")

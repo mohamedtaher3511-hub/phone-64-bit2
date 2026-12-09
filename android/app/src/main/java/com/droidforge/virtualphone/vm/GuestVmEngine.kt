@@ -623,10 +623,15 @@ class GuestVmEngine(private val context: Context) {
                         return -33
                     }
                     if (!isQcow2FileHeader(varsFile) && varsFile.length() < AndroidGuestManager.PFLASH_TOTAL_BYTES) {
-                        val alignRes = androidManager.alignRawEfiVarsToPflashSize(varsFile)
-                        if (alignRes.isSuccess) {
-                            listener.onOutput("[UEFI] Padded raw efi_vars.fd to 64 MB pflash bank size.", false)
+                        val alignRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(varsFile)
+                        if (alignRes.isFailure) {
+                            val err = "ERROR: Failed to pad raw efi_vars.fd to 64 MB pflash bank size: ${alignRes.exceptionOrNull()?.message}"
+                            listener.onOutput(err, true)
+                            updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                            listener.onStateChanged(false, -1, -33)
+                            return -33
                         }
+                        listener.onOutput("[UEFI] Padded raw efi_vars.fd to 64 MB pflash bank size.", false)
                     }
                 }
                 if (android.systemDiskPath.isNotBlank() && File(android.systemDiskPath).exists()) {

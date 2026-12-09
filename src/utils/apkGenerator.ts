@@ -3545,6 +3545,10 @@ class AndroidGuestManager(private val context: Context) {
         }
     }
 
+    fun alignRawEfiVarsToPflashSize(rawFile: File): Result<Long> {
+        return Companion.alignRawEfiVarsToPflashSize(rawFile)
+    }
+
     fun validateComponentFile(file: File, type: AndroidComponentType): AndroidComponentValidation {
         if (!file.exists() || !file.isFile || !file.canRead()) {
             return AndroidComponentValidation(false, "Missing", "\${type.fileName} is missing or unreadable.")
@@ -5152,10 +5156,15 @@ class GuestVmEngine(private val context: Context) {
                         return -33
                     }
                     if (!isQcow2FileHeader(varsFile) && varsFile.length() < AndroidGuestManager.PFLASH_TOTAL_BYTES) {
-                        val alignRes = androidManager.alignRawEfiVarsToPflashSize(varsFile)
-                        if (alignRes.isSuccess) {
-                            listener.onOutput("[UEFI] Padded raw efi_vars.fd to 64 MB pflash bank size.", false)
+                        val alignRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(varsFile)
+                        if (alignRes.isFailure) {
+                            val err = "ERROR: Failed to pad raw efi_vars.fd to 64 MB pflash bank size: \${alignRes.exceptionOrNull()?.message}"
+                            listener.onOutput(err, true)
+                            updateLifecycle(VmLifecycleState.ERROR, err, listener)
+                            listener.onStateChanged(false, -1, -33)
+                            return -33
                         }
+                        listener.onOutput("[UEFI] Padded raw efi_vars.fd to 64 MB pflash bank size.", false)
                     }
                 }
                 if (android.systemDiskPath.isNotBlank() && File(android.systemDiskPath).exists()) {
@@ -7370,11 +7379,34 @@ class DualOsVmUnitTest {
         // Test safe alignment of raw EFI vars to QEMU 64MB pflash bank size
         val tempRawEfi = File.createTempFile("efi-raw-align-", ".fd")
         try {
+            // Case 1: RAW file smaller than PFlash (e.g. 64 KB -> padded to 64 MB)
             tempRawEfi.writeBytes(ByteArray(64 * 1024))
             val alignRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(tempRawEfi)
             assertTrue("Raw EFI vars padding should succeed: \${alignRes.exceptionOrNull()?.message}", alignRes.isSuccess)
             assertEquals(64L * 1024L * 1024L, tempRawEfi.length())
             assertTrue(AndroidGuestManager.validateEfiVarsSize(tempRawEfi.length()).valid)
+
+            // Case 2: RAW file already at required PFlash size (64 MB -> success, remains unchanged)
+            val alreadyPaddedRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(tempRawEfi)
+            assertTrue(alreadyPaddedRes.isSuccess)
+            assertEquals(64L * 1024L * 1024L, tempRawEfi.length())
+
+            // Case 3: RAW file exceeds maximum capacity (e.g. 64 MB + 4096 bytes -> fails with IllegalArgumentException)
+            val oversizedFile = File.createTempFile("efi-oversized-", ".fd")
+            try {
+                java.io.RandomAccessFile(oversizedFile, "rw").use { it.setLength(64L * 1024L * 1024L + 4096L) }
+                val overRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(oversizedFile)
+                assertTrue("Oversized EFI vars must fail", overRes.isFailure)
+                assertTrue(overRes.exceptionOrNull() is IllegalArgumentException)
+            } finally {
+                oversizedFile.delete()
+            }
+
+            // Case 4: Expansion or write failure (e.g. missing / non-existent file -> fails with IOException)
+            val missingFile = File(tempRawEfi.parentFile, "non-existent-efi-" + System.currentTimeMillis() + ".fd")
+            val missingRes = AndroidGuestManager.alignRawEfiVarsToPflashSize(missingFile)
+            assertTrue("Missing file must fail", missingRes.isFailure)
+            assertTrue(missingRes.exceptionOrNull() is java.io.IOException)
         } finally {
             tempRawEfi.delete()
         }
