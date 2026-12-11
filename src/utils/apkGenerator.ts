@@ -8800,11 +8800,27 @@ class DualOsVmUnitTest {
         assertEquals(256, sig.size)
 
         // 3. ADB sync wire headers + package parser
-        val sendHdr = GuestAdbClient.buildSyncSendPayload("/data/local/tmp/test.apk,0644")
+        val remoteSpec = "/data/local/tmp/test.apk,0644"
+        val sendHdr = GuestAdbClient.buildSyncSendPayload(remoteSpec)
+        assertEquals(8 + remoteSpec.toByteArray(Charsets.UTF_8).size, sendHdr.size)
         assertEquals("SEND", String(sendHdr, 0, 4, Charsets.US_ASCII))
+        assertEquals(remoteSpec.toByteArray(Charsets.UTF_8).size, ByteBuffer.wrap(sendHdr).order(ByteOrder.LITTLE_ENDIAN).getInt(4))
+
         val dataHdr = GuestAdbClient.buildSyncDataChunkHeader(4096)
+        assertEquals(8, dataHdr.size)
         assertEquals("DATA", String(dataHdr, 0, 4, Charsets.US_ASCII))
-        assertEquals(4096, ByteBuffer.wrap(dataHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0))
+        assertEquals(0x00.toByte(), dataHdr[4])
+        assertEquals(0x10.toByte(), dataHdr[5])
+        assertEquals(0x00.toByte(), dataHdr[6])
+        assertEquals(0x00.toByte(), dataHdr[7])
+        assertEquals(4096, ByteBuffer.wrap(dataHdr).order(ByteOrder.LITTLE_ENDIAN).getInt(4))
+        assertEquals(4096, ByteBuffer.wrap(dataHdr, 4, 4).slice().order(ByteOrder.LITTLE_ENDIAN).getInt(0))
+
+        val doneHdr = GuestAdbClient.buildSyncDonePayload(0x12345678)
+        assertEquals(8, doneHdr.size)
+        assertEquals("DONE", String(doneHdr, 0, 4, Charsets.US_ASCII))
+        assertEquals(0x12345678, ByteBuffer.wrap(doneHdr).order(ByteOrder.LITTLE_ENDIAN).getInt(4))
+
         val pkgs = GuestAdbClient.parseInstalledPackagesOutput("package:com.z.app\\npackage:com.a.app\\npackage:com.a.app\\n")
         assertEquals(listOf("com.a.app", "com.z.app"), pkgs)
 
@@ -10250,42 +10266,54 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check TypeScript & 100% file parity if web workspace present
-        shell: bash
+      - name: Set up Node.js 22
+        if: hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install npm dependencies cleanly
+        if: hashFiles('package.json') != ''
         run: |
           set -Eeuo pipefail
-          if [ -f "package.json" ] && [ -f "src/utils/apkGenerator.ts" ]; then
-            npx -y tsx --version || true
-            npm ci
-            npx tsc --noEmit
-            npx tsx -e "
-              import fs from 'node:fs';
-              import path from 'node:path';
-              import { generateVirtualPhoneAndroidProject } from './src/utils/apkGenerator';
-              import { DEFAULT_VM_CONFIG } from './src/data/vmProfiles';
-              const generated = generateVirtualPhoneAndroidProject(DEFAULT_VM_CONFIG);
-              let mismatches = 0;
-              for (const [relPath, expected] of Object.entries(generated)) {
-                const diskPath = (relPath.startsWith('scripts/') || relPath.startsWith('.github/') || relPath === 'README.md')
-                  ? relPath
-                  : path.join('android', relPath);
-                if (!fs.existsSync(diskPath)) {
-                  console.error('MISSING ON DISK:', diskPath);
-                  mismatches++;
-                  continue;
-                }
-                const actual = fs.readFileSync(diskPath, 'utf8');
-                if (actual !== expected) {
-                  console.error('PARITY MISMATCH:', diskPath);
-                  mismatches++;
-                }
+          npm ci
+
+      - name: Run TypeScript type check
+        if: hashFiles('package.json') != ''
+        run: |
+          set -Eeuo pipefail
+          npx tsc --noEmit
+
+      - name: Verify APK generator byte-for-byte parity
+        if: hashFiles('package.json') != ''
+        run: |
+          set -Eeuo pipefail
+          npx tsx -e "
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { generateVirtualPhoneAndroidProject } from './src/utils/apkGenerator';
+            import { DEFAULT_VM_CONFIG } from './src/data/vmProfiles';
+            const generated = generateVirtualPhoneAndroidProject(DEFAULT_VM_CONFIG);
+            let mismatches = 0;
+            for (const [relPath, expected] of Object.entries(generated)) {
+              const diskPath = (relPath.startsWith('scripts/') || relPath.startsWith('.github/') || relPath === 'README.md')
+                ? relPath
+                : path.join('android', relPath);
+              if (!fs.existsSync(diskPath)) {
+                console.error('MISSING ON DISK:', diskPath);
+                mismatches++;
+                continue;
               }
-              if (mismatches > 0) process.exit(1);
-              console.log('Verified 100% byte-for-byte parity across', Object.keys(generated).length, 'files.');
-            "
-          else
-            echo "Standalone Android export detected; skipping web parity check."
-          fi
+              const actual = fs.readFileSync(diskPath, 'utf8');
+              if (actual !== expected) {
+                console.error('PARITY MISMATCH:', diskPath);
+                mismatches++;
+              }
+            }
+            if (mismatches > 0) process.exit(1);
+            console.log('Verified 100% byte-for-byte parity across', Object.keys(generated).length, 'files.');
+          "
 
   build-arm64:
     name: Cross-Compile QEMU 9.1.0 (arm64-v8a) & Build APK

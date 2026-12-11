@@ -447,11 +447,27 @@ class DualOsVmUnitTest {
         assertEquals(256, sig.size)
 
         // 3. ADB sync wire headers + package parser
-        val sendHdr = GuestAdbClient.buildSyncSendPayload("/data/local/tmp/test.apk,0644")
+        val remoteSpec = "/data/local/tmp/test.apk,0644"
+        val sendHdr = GuestAdbClient.buildSyncSendPayload(remoteSpec)
+        assertEquals(8 + remoteSpec.toByteArray(Charsets.UTF_8).size, sendHdr.size)
         assertEquals("SEND", String(sendHdr, 0, 4, Charsets.US_ASCII))
+        assertEquals(remoteSpec.toByteArray(Charsets.UTF_8).size, ByteBuffer.wrap(sendHdr).order(ByteOrder.LITTLE_ENDIAN).getInt(4))
+
         val dataHdr = GuestAdbClient.buildSyncDataChunkHeader(4096)
+        assertEquals(8, dataHdr.size)
         assertEquals("DATA", String(dataHdr, 0, 4, Charsets.US_ASCII))
-        assertEquals(4096, ByteBuffer.wrap(dataHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0))
+        assertEquals(0x00.toByte(), dataHdr[4])
+        assertEquals(0x10.toByte(), dataHdr[5])
+        assertEquals(0x00.toByte(), dataHdr[6])
+        assertEquals(0x00.toByte(), dataHdr[7])
+        assertEquals(4096, ByteBuffer.wrap(dataHdr).order(ByteOrder.LITTLE_ENDIAN).getInt(4))
+        assertEquals(4096, ByteBuffer.wrap(dataHdr, 4, 4).slice().order(ByteOrder.LITTLE_ENDIAN).getInt(0))
+
+        val doneHdr = GuestAdbClient.buildSyncDonePayload(0x12345678)
+        assertEquals(8, doneHdr.size)
+        assertEquals("DONE", String(doneHdr, 0, 4, Charsets.US_ASCII))
+        assertEquals(0x12345678, ByteBuffer.wrap(doneHdr).order(ByteOrder.LITTLE_ENDIAN).getInt(4))
+
         val pkgs = GuestAdbClient.parseInstalledPackagesOutput("package:com.z.app\npackage:com.a.app\npackage:com.a.app\n")
         assertEquals(listOf("com.a.app", "com.z.app"), pkgs)
 
