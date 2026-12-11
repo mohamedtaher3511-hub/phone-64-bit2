@@ -1089,6 +1089,15 @@ class MainActivity : ComponentActivity() {
                                             .verticalScroll(rememberScrollState()),
                                         verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
+                                        // Derived in outer Home Column scope so both the Virtual Phone Card and Display Preview read the same validated state
+                                        val filesShortStatus = AndroidGuestManager.formatFilesShortStatus(
+                                            readiness = androidReadiness,
+                                            isDownloading = isDownloading,
+                                            isVerifying = isVerifyingAndroidFiles,
+                                            isImporting = isImporting,
+                                            isInitializingUserdata = isInitializingUserdata
+                                        )
+
                                         // 1. Virtual Phone Card
                                         val statusBadgeBg = when (deviceStatus) {
                                             VirtualDeviceStatus.RUNNING -> Color(0xFF143D26)
@@ -1169,18 +1178,6 @@ class MainActivity : ComponentActivity() {
                                                 }
 
                                                 // Concise Android System Files status row
-                                                val filesShortStatus = when {
-                                                    isDownloading -> "Downloading Android guest files..."
-                                                    isVerifyingAndroidFiles || isImporting -> "Verifying Android system files..."
-                                                    isInitializingUserdata -> "Initializing persistent storage..."
-                                                    androidReadiness?.state == AndroidReadinessState.READY_TO_BOOT ->
-                                                        "System files ready (${androidReadiness?.importedFiles?.size ?: 0} verified)"
-                                                    androidReadiness?.state == AndroidReadinessState.USERDATA_REQUIRED ->
-                                                        "OS ready — initialize Userdata in Setup"
-                                                    androidReadiness?.state == AndroidReadinessState.INCOMPATIBLE_FILES ->
-                                                        androidReadiness?.incompatibleReasons?.firstOrNull() ?: "Incompatible guest files"
-                                                    else -> "Android system files not installed"
-                                                }
                                                 Text(
                                                     text = "System Files: $filesShortStatus",
                                                     style = MaterialTheme.typography.bodySmall,

@@ -749,6 +749,76 @@ class AndroidGuestManager(private val context: Context) {
                     )
             }
         }
+
+        fun formatFilesShortStatus(
+            readiness: AndroidReadinessReport?,
+            isDownloading: Boolean = false,
+            isVerifying: Boolean = false,
+            isImporting: Boolean = false,
+            isInitializingUserdata: Boolean = false
+        ): String {
+            return when {
+                isDownloading -> "Downloading Android guest files..."
+                isVerifying || isImporting || readiness?.state == AndroidReadinessState.VERIFYING_FILES ->
+                    "Verifying Android system files..."
+                isInitializingUserdata -> "Initializing persistent storage..."
+                readiness == null -> "Checking Android guest files..."
+                readiness.state == AndroidReadinessState.READY_TO_BOOT ->
+                    "System files ready (${readiness.importedFiles.size} verified)"
+                readiness.state == AndroidReadinessState.USERDATA_REQUIRED ->
+                    "OS ready — initialize Userdata (userdata.qcow2) in Setup"
+                readiness.state == AndroidReadinessState.INCOMPATIBLE_FILES ->
+                    readiness.incompatibleReasons.firstOrNull() ?: "Incompatible guest files"
+                else -> {
+                    val hasUefiDisk = readiness.uefiSystemDisk.valid
+                    val hasEfiVars = readiness.efiVars.valid
+                    val hasKernel = readiness.kernel.valid
+                    val hasSystem = readiness.systemDisk.valid
+                    val hasVendor = readiness.vendorDisk.valid
+                    val hasRamdisk = readiness.initrd.valid
+                    val hasDtb = readiness.dtb.valid
+                    val hasUserdata = readiness.userdataDisk.valid
+
+                    val anyUefi = hasUefiDisk || hasEfiVars
+                    val anyDirect = hasKernel || hasSystem || hasVendor || hasRamdisk || hasDtb
+
+                    when {
+                        anyUefi && !hasUefiDisk -> {
+                            val missing = buildList {
+                                add("UEFI disk (vda.qcow2)")
+                                if (!hasUserdata) add("userdata.qcow2")
+                            }
+                            "Missing bundle components: ${missing.joinToString(", ")}"
+                        }
+                        anyDirect -> {
+                            val missingRequired = buildList {
+                                if (!hasKernel) add("Kernel (Image)")
+                                if (!hasSystem) add("System (system.img)")
+                                if (!hasUserdata) add("userdata.qcow2")
+                            }
+                            val missingOptional = buildList {
+                                if (!hasVendor) add("Vendor")
+                                if (!hasRamdisk) add("Ramdisk")
+                            }
+                            val optSuffix = if (missingOptional.isNotEmpty()) {
+                                "; optional: ${missingOptional.joinToString(", ")}"
+                            } else {
+                                ""
+                            }
+                            if (missingRequired.isNotEmpty()) {
+                                "Missing ${missingRequired.joinToString(", ")}$optSuffix"
+                            } else {
+                                "Missing Android guest bundle or userdata.qcow2"
+                            }
+                        }
+                        else -> {
+                            val userdataNote = if (!hasUserdata) ", userdata.qcow2" else ""
+                            "Missing Android bundle (vda.qcow2 or Kernel/System/Vendor/Ramdisk$userdataNote)"
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private val androidDir = File(context.filesDir, ANDROID_SUBDIR)

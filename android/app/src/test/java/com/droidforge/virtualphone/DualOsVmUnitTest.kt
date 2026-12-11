@@ -633,5 +633,37 @@ class DualOsVmUnitTest {
         assertTrue(AndroidDisplayResolution.FHD_1080X1920.isSupportedOn(compat8GbArm64, 3072))
         assertEquals(listOf(2, 4, 6), GuestVmEngine.availableCpuCountsForHost(is64BitHost = true, hostCores = 6))
         assertEquals(listOf(1, 2), GuestVmEngine.availableCpuCountsForHost(is64BitHost = false, hostCores = 4))
+
+        // 5. System file status formatting accurately reflects missing Kernel, System, Vendor, Ramdisk, userdata, or bundle components
+        val validComp = AndroidComponentStatus("Valid", File("/tmp/ok"), true, true, 1024L, "Valid", null, "")
+        assertTrue(AndroidGuestManager.formatFilesShortStatus(emptyReport).contains("vda.qcow2"))
+        assertTrue(AndroidGuestManager.formatFilesShortStatus(emptyReport).contains("userdata.qcow2"))
+
+        val kernelOnlyReport = emptyReport.copy(kernel = validComp)
+        val kernelOnlyMsg = AndroidGuestManager.formatFilesShortStatus(kernelOnlyReport)
+        assertTrue(kernelOnlyMsg.contains("System (system.img)"))
+        assertTrue(kernelOnlyMsg.contains("userdata.qcow2"))
+        assertTrue(kernelOnlyMsg.contains("Vendor"))
+        assertTrue(kernelOnlyMsg.contains("Ramdisk"))
+
+        val systemVendorReport = emptyReport.copy(systemDisk = validComp, vendorDisk = validComp, userdataDisk = validComp)
+        val systemVendorMsg = AndroidGuestManager.formatFilesShortStatus(systemVendorReport)
+        assertTrue(systemVendorMsg.contains("Kernel (Image)"))
+        assertFalse(systemVendorMsg.contains("Vendor"))
+        assertTrue(systemVendorMsg.contains("Ramdisk"))
+
+        val uefiPartialReport = emptyReport.copy(efiVars = validComp)
+        val uefiPartialMsg = AndroidGuestManager.formatFilesShortStatus(uefiPartialReport)
+        assertTrue(uefiPartialMsg.contains("vda.qcow2"))
+        assertTrue(uefiPartialMsg.contains("userdata.qcow2"))
+
+        val userdataMissingReport = emptyReport.copy(
+            bootProfile = AndroidBootProfile.UEFI_DISK,
+            uefiSystemDisk = validComp,
+            state = AndroidReadinessState.USERDATA_REQUIRED
+        )
+        assertTrue(AndroidGuestManager.formatFilesShortStatus(userdataMissingReport).contains("userdata.qcow2"))
+        assertTrue(AndroidGuestManager.formatFilesShortStatus(bootableReport).contains("ready"))
+        assertEquals("Corrupted vda.qcow2", AndroidGuestManager.formatFilesShortStatus(incompatibleReport))
     }
 }
