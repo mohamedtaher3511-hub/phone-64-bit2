@@ -133,7 +133,8 @@ class DiskImageManager(private val context: Context) {
         }
 
         val virtualSize = buf.getLong(24)
-        if (virtualSize <= 0L) {
+        val maxSaneVirtualBytes = 8L * 1024L * 1024L * 1024L * 1024L // 8 TB sanity cap
+        if (virtualSize <= 0L || virtualSize > maxSaneVirtualBytes) {
             return Qcow2ValidationResult(
                 valid = false,
                 version = version,
@@ -156,6 +157,16 @@ class DiskImageManager(private val context: Context) {
                 )
             }
             val refcountOrder = buf.getInt(96)
+            if (refcountOrder !in 0..6) {
+                return Qcow2ValidationResult(
+                    valid = false,
+                    version = version,
+                    clusterBits = clusterBits,
+                    virtualSizeBytes = virtualSize,
+                    fileSizeBytes = totalFileSize,
+                    errorMessage = "Invalid QCOW2 v3 refcount_order=$refcountOrder (expected 0..6)"
+                )
+            }
             val headerLength = buf.getInt(100)
             if (headerLength < MIN_QCOW2_V3_HEADER_BYTES) {
                 return Qcow2ValidationResult(

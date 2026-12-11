@@ -1,5 +1,8 @@
 package com.droidforge.virtualphone
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.view.MotionEvent
@@ -41,6 +44,8 @@ import com.droidforge.virtualphone.vm.DisplayStats
 import com.droidforge.virtualphone.vm.DisplayStatsListener
 import com.droidforge.virtualphone.vm.DownloadPhase
 import com.droidforge.virtualphone.vm.DownloadProgress
+import com.droidforge.virtualphone.vm.GuestAdbClient
+import com.droidforge.virtualphone.vm.GuestAdbStatus
 import com.droidforge.virtualphone.vm.GuestOsType
 import com.droidforge.virtualphone.vm.GuestVmEngine
 import com.droidforge.virtualphone.vm.PendingDownloadState
@@ -62,6 +67,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var cloudInitGenerator: CloudInitSeedGenerator
     private lateinit var androidGuestManager: AndroidGuestManager
     private lateinit var displayBridge: AndroidDisplayBridge
+    private lateinit var guestAdbClient: GuestAdbClient
     private val workerExecutor = Executors.newCachedThreadPool()
     private val importCancelled = AtomicBoolean(false)
     private val downloadPauseRequested = AtomicBoolean(false)
@@ -97,6 +103,7 @@ class MainActivity : ComponentActivity() {
         cloudInitGenerator = CloudInitSeedGenerator(applicationContext)
         androidGuestManager = AndroidGuestManager(applicationContext)
         displayBridge = AndroidDisplayBridge(vmEngine)
+        guestAdbClient = GuestAdbClient(applicationContext)
         extractAssetIfNeeded("qemu/edk2-aarch64-code.fd", File(filesDir, "edk2-aarch64-code.fd"))
         enableEdgeToEdge()
 
@@ -149,6 +156,35 @@ class MainActivity : ComponentActivity() {
                         )
                     )
                 }
+                val uiPrefs = remember { getSharedPreferences("droidforge_vm_ui_prefs", Context.MODE_PRIVATE) }
+                var selectedCores by remember {
+                    mutableIntStateOf(uiPrefs.getInt("cpu_cores", if (is64BitHost) 4 else 2).coerceIn(1, 8))
+                }
+                var selectedRamMb by remember {
+                    mutableIntStateOf(
+                        uiPrefs.getInt(
+                            "ram_mb",
+                            androidHostCompat.recommendedRamMb.coerceAtLeast(GuestVmEngine.MIN_ANDROID_ARM64_RAM_MB)
+                        ).coerceAtLeast(GuestVmEngine.MIN_ANDROID_ARM64_RAM_MB)
+                    )
+                }
+                var selectedUserdataGb by remember {
+                    mutableIntStateOf(uiPrefs.getInt("userdata_gb", AndroidGuestManager.DEFAULT_USERDATA_SIZE_GB).coerceIn(2, 64))
+                }
+                var adbStatus by remember {
+                    mutableStateOf(
+                        GuestAdbStatus(
+                            connected = false,
+                            bootCompleted = false,
+                            abiList = emptyList(),
+                            installedPackages = emptyList(),
+                            detail = "Guest ADB offline (boot Android VM first)."
+                        )
+                    )
+                }
+                var isInstallingApk by remember { mutableStateOf(false) }
+                var isQueryingAdb by remember { mutableStateOf(false) }
+                var copyLogStatus by remember { mutableStateOf("") }
 
                 val kernelPath = File(filesDir, "vmlinuz-arm64").absolutePath
                 val initrdPath = File(filesDir, "initrd-arm64").absolutePath
@@ -187,6 +223,13 @@ class MainActivity : ComponentActivity() {
                                 if (!running) {
                                     isGuestRunning = false
                                     displayBridge.stop()
+                                    adbStatus = GuestAdbStatus(
+                                        connected = false,
+                                        bootCompleted = false,
+                                        abiList = emptyList(),
+                                        installedPackages = emptyList(),
+                                        detail = "Guest ADB offline (VM stopped)."
+                                    )
                                 }
                                 activePid = pid
                                 if (!running && exitCode != null) {
@@ -215,6 +258,13 @@ class MainActivity : ComponentActivity() {
                                 }
                                 appendLog("[STAGE: ${stage.name}] $detail", isError = (stage == AndroidBootStage.BOOT_FAILED))
                             }
+                            if (stage == AndroidBootStage.SYSTEM_READY) {
+                                workerExecutor.execute {
+                                    val probedAdb = guestAdbClient.probeGuestStatus()
+                                    runOnUiThread { adbStatus = probedAdb }
+                                    appendLog("[ADB] ${probedAdb.detail}", isError = !probedAdb.connected)
+                                }
+                            }
                         }
 
                         override fun onLifecycleStateChanged(state: VmLifecycleState, detail: String) {
@@ -222,6 +272,39 @@ class MainActivity : ComponentActivity() {
                                 lifecycleState = state
                                 lifecycleDetail = detail
                                 isGuestRunning = (state == VmLifecycleState.RUNNING)
+                            }
+                        }
+                    }
+                }
+
+                val guestApkPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri: Uri? ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    if (!isProcessAlive || !isGuestRunning) {
+                        appendLog("[ADB ERR] Start Android VM and wait for boot completion before installing APKs.", isError = true)
+                        return@rememberLauncherForActivityResult
+                    }
+                    isInstallingApk = true
+                    appendLog("[ADB] Inspecting & installing selected APK inside Android guest VM...")
+                    workerExecutor.execute {
+                        try {
+                            val outcome = guestAdbClient.installApkFromUri(uri) { statusLine ->
+                                appendLog("[ADB] $statusLine")
+                            }
+                            val refreshed = if (outcome.success) guestAdbClient.probeGuestStatus() else null
+                            runOnUiThread {
+                                isInstallingApk = false
+                                if (refreshed != null) adbStatus = refreshed
+                                appendLog(
+                                    if (outcome.success) "[ADB OK] ${outcome.message}" else "[ADB ERR] ${outcome.message}",
+                                    isError = !outcome.success
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            runOnUiThread {
+                                isInstallingApk = false
+                                appendLog("[ADB ERR] Unexpected APK install failure: ${t.message}", isError = true)
                             }
                         }
                     }
@@ -605,7 +688,25 @@ class MainActivity : ComponentActivity() {
                             )
                             Spacer(modifier = Modifier.height(12.dp))
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val buildUbuntuConfig = { diskPath: String ->
+                                    val hasBios = File(biosPath).exists() && File(biosPath).length() >= 1024L * 1024L
+                                    val hasKernel = File(kernelPath).exists() && File(initrdPath).exists()
+                                    val seedPath = try {
+                                        val seed = cloudInitGenerator.ensureSeedIso()
+                                        appendLog(
+                                            "[CLOUD-INIT] CIDATA seed ready (${seed.isoSizeBytes} B) -> login: user='${seed.username}' pass='${seed.password}'"
+                                        )
+                                        seed.isoPath
+                                    } catch (e: Exception) {
+                                        appendLog("Failed creating cloud-init seed ISO: ${e.message}", isError = true)
+                                        null
+                                    }
+                                    Triple(hasBios, hasKernel, seedPath)
+                                }
                                 Button(
                                     enabled = !isProcessAlive && !isImporting && !isDownloading,
                                     onClick = {
@@ -626,24 +727,13 @@ class MainActivity : ComponentActivity() {
                                             }
                                             is DiskStatus.Ready -> {
                                                 workerExecutor.execute {
-                                                    val hasBios = File(biosPath).exists() && File(biosPath).length() >= 1024L * 1024L
-                                                    val hasKernel = File(kernelPath).exists() && File(initrdPath).exists()
+                                                    val (hasBios, hasKernel, seedPath) = buildUbuntuConfig(resolved.path)
                                                     if (!hasBios && !hasKernel) {
                                                         appendLog(
                                                             "Cannot boot Ubuntu ARM64: missing UEFI firmware (edk2-aarch64-code.fd) and kernel/initrd.",
                                                             isError = true
                                                         )
                                                         return@execute
-                                                    }
-                                                    val seedPath = try {
-                                                        val seed = cloudInitGenerator.ensureSeedIso()
-                                                        appendLog(
-                                                            "[CLOUD-INIT] CIDATA seed ready (${seed.isoSizeBytes} B) -> login: user='${seed.username}' pass='${seed.password}'"
-                                                        )
-                                                        seed.isoPath
-                                                    } catch (e: Exception) {
-                                                        appendLog("Failed creating cloud-init seed ISO: ${e.message}", isError = true)
-                                                        null
                                                     }
                                                     vmEngine.startVirtualMachine(
                                                         VmLaunchConfig(
@@ -673,6 +763,31 @@ class MainActivity : ComponentActivity() {
                                     }
                                 ) {
                                     Text("Stop VM")
+                                }
+                                OutlinedButton(
+                                    enabled = isProcessAlive && !isImporting && !isDownloading,
+                                    onClick = {
+                                        val resolved = diskManager.resolveActiveDisk()
+                                        if (resolved is DiskStatus.Ready) {
+                                            workerExecutor.execute {
+                                                val (hasBios, hasKernel, seedPath) = buildUbuntuConfig(resolved.path)
+                                                vmEngine.restartVirtualMachine(
+                                                    VmLaunchConfig(
+                                                        cpuCores = if (is64BitHost) 4 else 2,
+                                                        ramMb = if (is64BitHost) 2048 else 768,
+                                                        diskPath = resolved.path,
+                                                        kernelPath = if (hasKernel) kernelPath else null,
+                                                        initrdPath = if (hasKernel) initrdPath else null,
+                                                        biosPath = if (hasBios) biosPath else null,
+                                                        seedIsoPath = seedPath
+                                                    ),
+                                                    listener
+                                                )
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text("Restart VM")
                                 }
                                 OutlinedButton(
                                     enabled = isProcessAlive,
@@ -998,42 +1113,96 @@ class MainActivity : ComponentActivity() {
 
                             Spacer(modifier = Modifier.height(10.dp))
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            // VM Hardware & Storage Parameters
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                listOf(2, 4, 6).forEach { cores ->
+                                    FilterChip(
+                                        selected = selectedCores == cores,
+                                        enabled = !isProcessAlive,
+                                        onClick = {
+                                            selectedCores = cores
+                                            uiPrefs.edit().putInt("cpu_cores", cores).apply()
+                                        },
+                                        label = { Text("${cores} vCPU") }
+                                    )
+                                }
+                                if (is64BitHost) {
+                                    listOf(2048, 3072, 4096).forEach { ramOpt ->
+                                        val fitsHost = androidHostCompat.totalHostRamMb <= 0L || ramOpt < androidHostCompat.totalHostRamMb
+                                        FilterChip(
+                                            selected = selectedRamMb == ramOpt,
+                                            enabled = !isProcessAlive && fitsHost,
+                                            onClick = {
+                                                selectedRamMb = ramOpt
+                                                uiPrefs.edit().putInt("ram_mb", ramOpt).apply()
+                                            },
+                                            label = { Text("${ramOpt}MB") }
+                                        )
+                                    }
+                                }
+                                listOf(4, 8, 16).forEach { gbOpt ->
+                                    FilterChip(
+                                        selected = selectedUserdataGb == gbOpt,
+                                        enabled = !isProcessAlive,
+                                        onClick = {
+                                            selectedUserdataGb = gbOpt
+                                            uiPrefs.edit().putInt("userdata_gb", gbOpt).apply()
+                                        },
+                                        label = { Text("Data ${gbOpt}GB") }
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+
+                            fun buildAndroidVmConfig(): VmLaunchConfig {
+                                val paths = androidGuestManager.getPaths()
+                                val report = androidReadiness
+                                val effectiveProfile = report?.bootProfile ?: AndroidBootProfile.DIRECT_KERNEL
+                                val launchRamMb = if (is64BitHost) {
+                                    selectedRamMb.coerceAtLeast(GuestVmEngine.MIN_ANDROID_ARM64_RAM_MB)
+                                } else {
+                                    GuestVmEngine.MAX_ARM32_HOST_RAM_MB
+                                }
+                                return VmLaunchConfig(
+                                    name = "DroidForge-Android-ARM64",
+                                    osType = GuestOsType.ANDROID,
+                                    cpuCores = selectedCores,
+                                    ramMb = launchRamMb,
+                                    androidConfig = AndroidGuestLaunchConfig(
+                                        bootProfile = effectiveProfile,
+                                        biosPath = biosPath,
+                                        efiVarsPath = if (paths.efiVarsFile.exists()) paths.efiVarsFile.absolutePath else null,
+                                        uefiSystemDiskPath = if (paths.uefiSystemDiskFile.exists()) paths.uefiSystemDiskFile.absolutePath else null,
+                                        kernelPath = if (paths.kernelFile.exists()) paths.kernelFile.absolutePath else "",
+                                        initrdPath = if (paths.initrdFile.exists()) paths.initrdFile.absolutePath else null,
+                                        systemDiskPath = if (paths.systemDiskFile.exists()) paths.systemDiskFile.absolutePath else "",
+                                        systemDiskFormat = if (paths.systemDiskFile.name.endsWith(".qcow2")) "qcow2" else "raw",
+                                        vendorDiskPath = if (paths.vendorDiskFile.exists()) paths.vendorDiskFile.absolutePath else null,
+                                        vendorDiskFormat = if (paths.vendorDiskFile.name.endsWith(".qcow2")) "qcow2" else "raw",
+                                        dtbPath = if (paths.dtbFile.exists()) paths.dtbFile.absolutePath else null,
+                                        userdataDiskPath = if (paths.userdataDiskFile.exists()) paths.userdataDiskFile.absolutePath else null,
+                                        kernelAppend = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
+                                        enableVirtioGpu = true,
+                                        enableVirtioInput = true
+                                    )
+                                )
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Button(
                                     enabled = androidHostCompat.canLaunch && !isProcessAlive && !isImporting && !isDownloading && (androidReadiness?.isBootable == true),
                                     onClick = {
-                                        val paths = androidGuestManager.getPaths()
-                                        val report = androidReadiness
-                                        val effectiveProfile = report?.bootProfile ?: AndroidBootProfile.DIRECT_KERNEL
-                                        val launchRamMb = androidHostCompat.recommendedRamMb
+                                        val vmCfg = buildAndroidVmConfig()
                                         workerExecutor.execute {
-                                            appendLog("[ANDROID] Launching ${effectiveProfile.displayName} (${launchRamMb}M RAM) via QEMU virt (VirtIO Block/GPU/Input + VNC :1)...")
-                                            vmEngine.startVirtualMachine(
-                                                VmLaunchConfig(
-                                                    name = "DroidForge-Android-ARM64",
-                                                    osType = GuestOsType.ANDROID,
-                                                    cpuCores = if (is64BitHost) 4 else 2,
-                                                    ramMb = launchRamMb,
-                                                    androidConfig = AndroidGuestLaunchConfig(
-                                                        bootProfile = effectiveProfile,
-                                                        biosPath = biosPath,
-                                                        efiVarsPath = if (paths.efiVarsFile.exists()) paths.efiVarsFile.absolutePath else null,
-                                                        uefiSystemDiskPath = if (paths.uefiSystemDiskFile.exists()) paths.uefiSystemDiskFile.absolutePath else null,
-                                                        kernelPath = if (paths.kernelFile.exists()) paths.kernelFile.absolutePath else "",
-                                                        initrdPath = if (paths.initrdFile.exists()) paths.initrdFile.absolutePath else null,
-                                                        systemDiskPath = if (paths.systemDiskFile.exists()) paths.systemDiskFile.absolutePath else "",
-                                                        systemDiskFormat = if (paths.systemDiskFile.name.endsWith(".qcow2")) "qcow2" else "raw",
-                                                        vendorDiskPath = if (paths.vendorDiskFile.exists()) paths.vendorDiskFile.absolutePath else null,
-                                                        vendorDiskFormat = if (paths.vendorDiskFile.name.endsWith(".qcow2")) "qcow2" else "raw",
-                                                        dtbPath = if (paths.dtbFile.exists()) paths.dtbFile.absolutePath else null,
-                                                        userdataDiskPath = if (paths.userdataDiskFile.exists()) paths.userdataDiskFile.absolutePath else null,
-                                                        kernelAppend = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
-                                                        enableVirtioGpu = true,
-                                                        enableVirtioInput = true
-                                                    )
-                                                ),
-                                                listener
-                                            )
+                                            appendLog("[ANDROID] Launching ${vmCfg.androidConfig?.bootProfile?.displayName} (${vmCfg.cpuCores} vCPU, ${vmCfg.ramMb}M RAM) via QEMU virt...")
+                                            vmEngine.startVirtualMachine(vmCfg, listener)
                                         }
                                     }
                                 ) {
@@ -1048,6 +1217,19 @@ class MainActivity : ComponentActivity() {
                                     }
                                 ) {
                                     Text("Stop VM")
+                                }
+                                OutlinedButton(
+                                    enabled = androidHostCompat.canLaunch && isProcessAlive && !isImporting && !isDownloading,
+                                    onClick = {
+                                        val vmCfg = buildAndroidVmConfig()
+                                        workerExecutor.execute {
+                                            displayBridge.stop()
+                                            appendLog("[ANDROID] Restarting Android ARM64 VM...")
+                                            vmEngine.restartVirtualMachine(vmCfg, listener)
+                                        }
+                                    }
+                                ) {
+                                    Text("Restart VM")
                                 }
                                 OutlinedButton(
                                     enabled = isProcessAlive,
@@ -1070,6 +1252,81 @@ class MainActivity : ComponentActivity() {
                                     }
                                 ) {
                                     Text("QMP Status")
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            // Virtual Phone Guest App Installer & Launcher (ADB over 127.0.0.1:5555 inside guest)
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "Virtual Phone Apps (In-Guest ADB 127.0.0.1:5555)",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = adbStatus.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (adbStatus.bootCompleted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Button(
+                                            enabled = isProcessAlive && isGuestRunning && !isInstallingApk && !isImporting && !isDownloading,
+                                            onClick = { guestApkPickerLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*")) }
+                                        ) {
+                                            Text(if (isInstallingApk) "Installing in VM..." else "Install APK Inside Guest VM")
+                                        }
+                                        OutlinedButton(
+                                            enabled = isProcessAlive && !isQueryingAdb,
+                                            onClick = {
+                                                isQueryingAdb = true
+                                                workerExecutor.execute {
+                                                    val st = guestAdbClient.probeGuestStatus()
+                                                    runOnUiThread {
+                                                        isQueryingAdb = false
+                                                        adbStatus = st
+                                                        appendLog("[ADB] ${st.detail}", isError = !st.connected)
+                                                    }
+                                                }
+                                            }
+                                        ) {
+                                            Text(if (isQueryingAdb) "Probing ADB..." else "Connect ADB / Refresh Apps")
+                                        }
+                                    }
+                                    if (adbStatus.installedPackages.isNotEmpty()) {
+                                        adbStatus.installedPackages.forEach { pkg ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = pkg,
+                                                    modifier = Modifier.weight(1f),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                                OutlinedButton(
+                                                    enabled = isProcessAlive && adbStatus.bootCompleted,
+                                                    onClick = {
+                                                        workerExecutor.execute {
+                                                            val (ok, msg) = guestAdbClient.launchGuestPackage(pkg)
+                                                            appendLog(if (ok) "[ADB] $msg" else "[ADB ERR] $msg", isError = !ok)
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text("Launch", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1109,9 +1366,10 @@ class MainActivity : ComponentActivity() {
                                     onClick = {
                                         isInitializingUserdata = true
                                         lifecycleState = VmLifecycleState.PREPARING
-                                        appendLog("[ANDROID] Checking/formatting 8GB persistent QCOW2 userdata...")
+                                        val sizeGb = selectedUserdataGb
+                                        appendLog("[ANDROID] Checking/formatting ${sizeGb}GB persistent QCOW2 userdata...")
                                         workerExecutor.execute {
-                                            val (ok, msg) = androidGuestManager.initUserdataDisk(vmEngine, 8)
+                                            val (ok, msg) = androidGuestManager.initUserdataDisk(vmEngine, sizeGb)
                                             val report = androidGuestManager.evaluateReadiness()
                                             runOnUiThread {
                                                 isInitializingUserdata = false
@@ -1122,7 +1380,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 ) {
-                                    Text(if (isInitializingUserdata) "Formatting..." else "Initialize Userdata")
+                                    Text(if (isInitializingUserdata) "Formatting..." else "Initialize Userdata (${selectedUserdataGb}GB)")
                                 }
                                 OutlinedButton(
                                     enabled = !isProcessAlive && !isVerifyingAndroidFiles,
@@ -1499,7 +1757,44 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (copyLogStatus.isNotBlank()) "Diagnostic Log ($copyLogStatus)" else "Diagnostic Log (${logs.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    enabled = logs.isNotEmpty(),
+                                    onClick = {
+                                        try {
+                                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            val text = logs.asReversed().joinToString("\n")
+                                            cm?.setPrimaryClip(ClipData.newPlainText("DroidForge Diagnostic Log", text))
+                                            copyLogStatus = "Copied ${logs.size} lines"
+                                        } catch (t: Throwable) {
+                                            copyLogStatus = "Copy failed"
+                                        }
+                                    }
+                                ) {
+                                    Text("Copy Log")
+                                }
+                                TextButton(
+                                    enabled = logs.isNotEmpty(),
+                                    onClick = {
+                                        logs.clear()
+                                        copyLogStatus = ""
+                                    }
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
                         val logsModifier = if (selectedOs == GuestOsType.UBUNTU) {
                             Modifier.weight(1f).fillMaxWidth()
                         } else {
@@ -1510,7 +1805,12 @@ class MainActivity : ComponentActivity() {
                                 Text(
                                     text = line,
                                     fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.bodySmall
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (line.startsWith("[ERR]") || line.contains(" ERR]")) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
                                 )
                             }
                         }
@@ -1525,8 +1825,14 @@ class MainActivity : ComponentActivity() {
         importCancelled.set(true)
         // Pause download cleanly so partial file remains resumable after app close
         downloadPauseRequested.set(true)
-        displayBridge.release()
-        vmEngine.stopVirtualMachine(force = true)
+        try {
+            displayBridge.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            vmEngine.stopVirtualMachine(force = true)
+        } catch (_: Throwable) {
+        }
         workerExecutor.shutdownNow()
     }
 }

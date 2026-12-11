@@ -861,10 +861,14 @@ class GuestVmEngine(private val context: Context) {
         val curr = currentBootStage
         val newStage = when {
             line.contains("Kernel panic") ||
+                line.contains("end Kernel panic") ||
+                line.contains("Out of memory: Killed process") ||
                 line.contains("Internal error: Oops") ||
                 line.contains("init: Failed to") ||
                 line.contains("Unable to mount root fs") ||
                 line.contains("VFS: Cannot open root device") ||
+                line.contains("No bootable option or device was found") ||
+                line.contains("Failed to start UEFI") ||
                 line.contains("BdsDxe: failed to load Boot") ->
                 AndroidBootStage.BOOT_FAILED
 
@@ -1093,9 +1097,15 @@ class GuestVmEngine(private val context: Context) {
         val pid = currentPid
         if (pid <= 0) return -1
         monitoring.set(false)
-        val exitCode = nativeStopQemu(pid, force)
+        val exitCode = try {
+            nativeStopQemu(pid, force)
+        } catch (_: Throwable) {
+            -1
+        }
         currentPid = -1
         currentBootStage = AndroidBootStage.OFFLINE
+        val qmpSocket = File(getQmpSocketPath())
+        if (qmpSocket.exists()) qmpSocket.delete()
         updateLifecycle(VmLifecycleState.STOPPED, "VM stopped by user (exit=$exitCode)", listener)
         listener?.onBootStageChanged(AndroidBootStage.OFFLINE, "VM stopped by user (exit=$exitCode)")
         listener?.onStateChanged(false, -1, exitCode)
@@ -1104,6 +1114,10 @@ class GuestVmEngine(private val context: Context) {
 
     fun restartVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
         stopVirtualMachine(force = false, listener = listener)
+        try {
+            Thread.sleep(250)
+        } catch (_: InterruptedException) {
+        }
         return startVirtualMachine(config, listener)
     }
 }

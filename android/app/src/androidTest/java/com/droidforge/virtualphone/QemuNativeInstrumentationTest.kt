@@ -10,12 +10,15 @@ import com.droidforge.virtualphone.vm.CloudInitSeedGenerator
 import com.droidforge.virtualphone.vm.DiskImageManager
 import com.droidforge.virtualphone.vm.DiskImportListener
 import com.droidforge.virtualphone.vm.DiskStatus
+import com.droidforge.virtualphone.vm.GuestAdbClient
 import com.droidforge.virtualphone.vm.GuestOsType
 import com.droidforge.virtualphone.vm.GuestVmEngine
 import com.droidforge.virtualphone.vm.QemuBinaryStatus
 import com.droidforge.virtualphone.vm.UbuntuDownloadManager
 import com.droidforge.virtualphone.vm.VmEventListener
 import com.droidforge.virtualphone.vm.VmLaunchConfig
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -618,6 +621,43 @@ class QemuNativeInstrumentationTest {
         bridge.pressVolumeDown()
         bridge.sendTextInput("hello\n")
         bridge.release()
+    }
+
+    @Test
+    fun verifyGuestAdbApkInspectorAndQcow2VersionRejection() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val diskManager = DiskImageManager(context)
+
+        // Verify corrupt QCOW2 header version mismatch is rejected cleanly
+        val badHdr = ByteArray(104).apply {
+            this[0] = 'Q'.code.toByte()
+            this[1] = 'F'.code.toByte()
+            this[2] = 'I'.code.toByte()
+            this[3] = 0xFB.toByte()
+            java.nio.ByteBuffer.wrap(this).order(java.nio.ByteOrder.BIG_ENDIAN).putInt(4, 99)
+        }
+        val badQcowRes = diskManager.validateQcow2Header(badHdr, badHdr.size, badHdr.size.toLong())
+        assertFalse("Unsupported QCOW2 version 99 must be rejected", badQcowRes.valid)
+        assertTrue(badQcowRes.errorMessage?.contains("version") == true)
+
+        // Verify GuestAdbClient inspects ARM64 APK inside app cache
+        val sampleApk = File(context.cacheDir, "inst-arm64-test.apk")
+        try {
+            ZipOutputStream(sampleApk.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml")); zos.write(byteArrayOf(3, 0, 8, 0)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("classes.dex")); zos.write(byteArrayOf(1, 2, 3, 4)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("lib/arm64-v8a/libdummy.so")); zos.write(byteArrayOf(0x7F, 'E'.code.toByte())); zos.closeEntry()
+            }
+            val inspection = GuestAdbClient.inspectApkArchive(sampleApk, "inst-arm64-test.apk")
+            assertTrue(inspection.valid)
+            assertTrue(inspection.isCompatibleWithGuestAbis(listOf("arm64-v8a")))
+
+            val adbClient = GuestAdbClient(context)
+            val status = adbClient.probeGuestStatus("127.0.0.1", 59999)
+            assertFalse("Probing closed port must return offline cleanly without throwing", status.connected)
+        } finally {
+            sampleApk.delete()
+        }
     }
 }
 

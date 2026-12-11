@@ -747,6 +747,15 @@ class AndroidGuestManager(private val context: Context) {
         )
     }
 
+    fun cleanupStaleStagingDirs() {
+        if (!androidDir.exists()) return
+        androidDir.listFiles()?.forEach { child ->
+            if (child.isDirectory && (child.name.startsWith("staging-") || child.name.startsWith("staging_"))) {
+                child.deleteRecursively()
+            }
+        }
+    }
+
     fun getPeakDownloadStorageRequirement(existingPartBytes: Long = 0L): Long {
         val remainingZip = (LINEAGE_QEMU_BUNDLE_SIZE_BYTES - existingPartBytes).coerceAtLeast(0L)
         return remainingZip + LINEAGE_QEMU_BUNDLE_UNCOMPRESSED_BYTES + DYNAMIC_SAFETY_MARGIN_BYTES
@@ -839,6 +848,7 @@ class AndroidGuestManager(private val context: Context) {
     }
 
     fun evaluateReadiness(): AndroidReadinessReport {
+        cleanupStaleStagingDirs()
         val paths = getPaths()
 
         fun inspect(name: String, file: File, type: AndroidComponentType?, desc: String): AndroidComponentStatus {
@@ -1629,8 +1639,16 @@ class AndroidGuestManager(private val context: Context) {
             }
 
             val freeBytes = StatFs(paths.baseDir.absolutePath).availableBytes
-            if (totalBytes > 0L && freeBytes < (totalBytes - existingBytes) + MIN_FREE_SPACE_MARGIN_BYTES) {
-                return AndroidBundleDownloadOutcome.Failed("Insufficient storage space (${DiskImageManager.formatBytes(freeBytes)} free).")
+            val safetyMargin = if (totalBytes >= 64L * 1024L * 1024L) DYNAMIC_SAFETY_MARGIN_BYTES else MIN_FREE_SPACE_MARGIN_BYTES
+            if (totalBytes > 0L && freeBytes < (totalBytes - existingBytes) + safetyMargin) {
+                return AndroidBundleDownloadOutcome.Failed(
+                    "Insufficient storage space: ${DiskImageManager.formatBytes(freeBytes)} free, need ${DiskImageManager.formatBytes((totalBytes - existingBytes) + safetyMargin)}."
+                )
+            }
+            if (totalBytes <= 0L && freeBytes < 256L * 1024L * 1024L) {
+                return AndroidBundleDownloadOutcome.Failed(
+                    "Insufficient storage space (${DiskImageManager.formatBytes(freeBytes)} free; need >= 256 MB when remote Content-Length is unknown)."
+                )
             }
 
             conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
@@ -1700,6 +1718,12 @@ class AndroidGuestManager(private val context: Context) {
                     output.flush()
                     output.fd.sync()
                 }
+            }
+
+            if (expectedTotal > 0L && partFile.length() != expectedTotal) {
+                return AndroidBundleDownloadOutcome.Failed(
+                    "Incomplete download size (${partFile.length()} / $expectedTotal bytes)."
+                )
             }
 
             val digest = MessageDigest.getInstance("SHA-256")

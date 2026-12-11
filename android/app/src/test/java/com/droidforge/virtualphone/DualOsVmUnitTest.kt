@@ -8,6 +8,7 @@ import com.droidforge.virtualphone.vm.AndroidGuestLaunchConfig
 import com.droidforge.virtualphone.vm.AndroidGuestManager
 import com.droidforge.virtualphone.vm.CloudInitSeedGenerator
 import com.droidforge.virtualphone.vm.DiskImageManager
+import com.droidforge.virtualphone.vm.GuestAdbClient
 import com.droidforge.virtualphone.vm.GuestOsType
 import com.droidforge.virtualphone.vm.GuestVmEngine
 import com.droidforge.virtualphone.vm.InputRoute
@@ -19,10 +20,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.KeyPairGenerator
+import java.security.interfaces.RSAPublicKey
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class DualOsVmUnitTest {
 
@@ -413,5 +419,86 @@ class DualOsVmUnitTest {
         )
         assertTrue(arm64Large.canLaunch)
         assertEquals(3072, arm64Large.recommendedRamMb)
+    }
+
+    @Test
+    fun guestAdbProtocolRsaAndApkAbiInspectionWorkAccurately() {
+        // 1. ADB packet encoding/decoding roundtrip + checksum + magic
+        val banner = "host::features=shell_v2\u0000".toByteArray(Charsets.UTF_8)
+        val encoded = GuestAdbClient.encodePacket(GuestAdbClient.CMD_CNXN, GuestAdbClient.ADB_VERSION, GuestAdbClient.ADB_MAX_DATA, banner)
+        val parsed = GuestAdbClient.readPacket(ByteArrayInputStream(encoded))
+        assertEquals(GuestAdbClient.CMD_CNXN, parsed.command)
+        assertEquals(GuestAdbClient.ADB_VERSION, parsed.arg0)
+        assertEquals(GuestAdbClient.ADB_MAX_DATA, parsed.arg1)
+        assertEquals(banner.size, parsed.dataLength)
+        assertEquals(GuestAdbClient.CMD_CNXN.inv(), parsed.magic)
+        assertEquals(GuestAdbClient.computePayloadChecksum(banner), parsed.dataChecksum)
+
+        // 2. RSA-2048 Android public key 524-byte struct + token signature
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val kp = kpg.generateKeyPair()
+        val pubStruct = GuestAdbClient.encodeAndroidRsaPublicKey(kp.public as RSAPublicKey)
+        assertEquals(524, pubStruct.size)
+        val pubBb = ByteBuffer.wrap(pubStruct).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(64, pubBb.getInt(0))
+        assertEquals(65537, pubBb.getInt(520))
+        val sig = GuestAdbClient.signAdbToken(kp.private, ByteArray(20) { it.toByte() })
+        assertEquals(256, sig.size)
+
+        // 3. ADB sync wire headers + package parser
+        val sendHdr = GuestAdbClient.buildSyncSendPayload("/data/local/tmp/test.apk,0644")
+        assertEquals("SEND", String(sendHdr, 0, 4, Charsets.US_ASCII))
+        val dataHdr = GuestAdbClient.buildSyncDataChunkHeader(4096)
+        assertEquals("DATA", String(dataHdr, 0, 4, Charsets.US_ASCII))
+        assertEquals(4096, ByteBuffer.wrap(dataHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0))
+        val pkgs = GuestAdbClient.parseInstalledPackagesOutput("package:com.z.app\npackage:com.a.app\npackage:com.a.app\n")
+        assertEquals(listOf("com.a.app", "com.z.app"), pkgs)
+
+        // 4. APK archive ABI inspection: ARM64, ARM32-only, Pure-DEX, and non-APK
+        val arm64Apk = File.createTempFile("arm64-test-", ".apk")
+        val arm32Apk = File.createTempFile("arm32-test-", ".apk")
+        val pureDexApk = File.createTempFile("pure-dex-", ".apk")
+        val bogusFile = File.createTempFile("not-an-apk-", ".apk")
+        try {
+            ZipOutputStream(arm64Apk.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml")); zos.write(byteArrayOf(3, 0, 8, 0)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("classes.dex")); zos.write(byteArrayOf(1, 2, 3, 4)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("lib/arm64-v8a/libapp.so")); zos.write(byteArrayOf(0x7F, 'E'.code.toByte())); zos.closeEntry()
+            }
+            val r64 = GuestAdbClient.inspectApkArchive(arm64Apk, "arm64-app.apk")
+            assertTrue(r64.valid)
+            assertTrue(r64.hasAndroidManifest)
+            assertTrue(r64.hasDex)
+            assertEquals(setOf("arm64-v8a"), r64.nativeAbis)
+            assertTrue(r64.isCompatibleWithGuestAbis(listOf("arm64-v8a")))
+            assertFalse(r64.isCompatibleWithGuestAbis(listOf("x86_64")))
+
+            ZipOutputStream(arm32Apk.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml")); zos.write(byteArrayOf(3, 0, 8, 0)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("lib/armeabi-v7a/liblegacy.so")); zos.write(byteArrayOf(0x7F, 'E'.code.toByte())); zos.closeEntry()
+            }
+            val r32 = GuestAdbClient.inspectApkArchive(arm32Apk, "arm32-only.apk")
+            assertTrue(r32.valid)
+            assertFalse("ARM32-only APK must not claim arm64-v8a compatibility", r32.isCompatibleWithGuestAbis(listOf("arm64-v8a")))
+
+            ZipOutputStream(pureDexApk.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml")); zos.write(byteArrayOf(3, 0, 8, 0)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("classes.dex")); zos.write(byteArrayOf(1, 2, 3, 4)); zos.closeEntry()
+            }
+            val rPure = GuestAdbClient.inspectApkArchive(pureDexApk, "pure.apk")
+            assertTrue(rPure.valid)
+            assertTrue(rPure.isUniversalPureDex)
+            assertTrue(rPure.isCompatibleWithGuestAbis(listOf("arm64-v8a")))
+
+            bogusFile.writeText("NOT_A_ZIP_OR_APK_ARCHIVE_CONTENT_PADDING_FOR_SIZE_CHECK_0123456789ABCDEF")
+            val rBogus = GuestAdbClient.inspectApkArchive(bogusFile, "bogus.apk")
+            assertFalse(rBogus.valid)
+        } finally {
+            arm64Apk.delete()
+            arm32Apk.delete()
+            pureDexApk.delete()
+            bogusFile.delete()
+        }
     }
 }

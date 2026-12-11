@@ -6,6 +6,50 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify-parity:
+    name: Verify TypeScript & APK Generator Parity
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check TypeScript & 100% file parity if web workspace present
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [ -f "package.json" ] && [ -f "src/utils/apkGenerator.ts" ]; then
+            npx -y tsx --version || true
+            npm ci
+            npx tsc --noEmit
+            npx tsx -e "
+              import fs from 'node:fs';
+              import path from 'node:path';
+              import { generateVirtualPhoneAndroidProject } from './src/utils/apkGenerator';
+              import { DEFAULT_VM_CONFIG } from './src/data/vmProfiles';
+              const generated = generateVirtualPhoneAndroidProject(DEFAULT_VM_CONFIG);
+              let mismatches = 0;
+              for (const [relPath, expected] of Object.entries(generated)) {
+                const diskPath = (relPath.startsWith('scripts/') || relPath.startsWith('.github/') || relPath === 'README.md')
+                  ? relPath
+                  : path.join('android', relPath);
+                if (!fs.existsSync(diskPath)) {
+                  console.error('MISSING ON DISK:', diskPath);
+                  mismatches++;
+                  continue;
+                }
+                const actual = fs.readFileSync(diskPath, 'utf8');
+                if (actual !== expected) {
+                  console.error('PARITY MISMATCH:', diskPath);
+                  mismatches++;
+                }
+              }
+              if (mismatches > 0) process.exit(1);
+              console.log('Verified 100% byte-for-byte parity across', Object.keys(generated).length, 'files.');
+            "
+          else
+            echo "Standalone Android export detected; skipping web parity check."
+          fi
+
   build-arm64:
     name: Cross-Compile QEMU 9.1.0 (arm64-v8a) & Build APK
     runs-on: ubuntu-24.04
