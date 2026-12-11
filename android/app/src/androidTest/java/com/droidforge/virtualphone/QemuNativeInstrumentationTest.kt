@@ -502,7 +502,7 @@ class QemuNativeInstrumentationTest {
                     assertTrue("UEFI args must attach vdb userdata with discard=unmap", uefiArgs.any { it.contains("id=vdb") && it.contains("discard=unmap,detect-zeroes=unmap") })
                     assertTrue("UEFI args must attach vdb userdata bootindex=1", uefiArgs.any { it.contains("drive=vdb,bootindex=1") })
                     assertTrue("Android TCG args must use -cpu max,pauth-impdef=on", uefiArgs.contains("max,pauth-impdef=on"))
-                    assertTrue("UEFI args must attach virtio-gpu-pci", uefiArgs.contains("virtio-gpu-pci"))
+                    assertTrue("UEFI args must attach virtio-gpu-pci with EDID resolution", uefiArgs.any { it.startsWith("virtio-gpu-pci") && it.contains("xres=720") && it.contains("yres=1280") })
                     assertTrue("UEFI args must attach usb-tablet", uefiArgs.any { it.startsWith("usb-tablet") })
                 }
             } finally {
@@ -536,7 +536,7 @@ class QemuNativeInstrumentationTest {
             assertTrue("Args must contain -append with recommended append", args.contains("-append") && args.contains(AndroidGuestManager.RECOMMENDED_KERNEL_APPEND))
             assertTrue("Args must configure VirtIO system drive sys0", args.any { it.contains("id=sys0") } && args.any { it.contains("drive=sys0,bootindex=1") })
             assertTrue("Args must configure VirtIO userdata drive data0", args.any { it.contains("id=data0") } && args.any { it.contains("drive=data0") })
-            assertTrue("Args must attach virtio-gpu-pci", args.contains("virtio-gpu-pci"))
+            assertTrue("Args must attach virtio-gpu-pci with EDID resolution", args.any { it.startsWith("virtio-gpu-pci") && it.contains("xres=720") && it.contains("yres=1280") })
             assertTrue("Args must attach virtio-tablet-pci", args.contains("virtio-tablet-pci"))
             assertTrue("Args must attach virtio-keyboard-pci", args.contains("virtio-keyboard-pci"))
             assertTrue("Args must specify -display none for Android", args.contains("-display") && args.contains("none"))

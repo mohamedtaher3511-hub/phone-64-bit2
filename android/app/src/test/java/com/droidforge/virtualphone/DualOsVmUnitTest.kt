@@ -2,10 +2,15 @@ package com.droidforge.virtualphone
 
 import com.droidforge.virtualphone.vm.AndroidBootProfile
 import com.droidforge.virtualphone.vm.AndroidBootStage
+import com.droidforge.virtualphone.vm.AndroidComponentStatus
 import com.droidforge.virtualphone.vm.AndroidComponentType
 import com.droidforge.virtualphone.vm.AndroidDisplayBridge
+import com.droidforge.virtualphone.vm.AndroidDisplayResolution
 import com.droidforge.virtualphone.vm.AndroidGuestLaunchConfig
 import com.droidforge.virtualphone.vm.AndroidGuestManager
+import com.droidforge.virtualphone.vm.AndroidHostCompatibility
+import com.droidforge.virtualphone.vm.AndroidReadinessReport
+import com.droidforge.virtualphone.vm.AndroidReadinessState
 import com.droidforge.virtualphone.vm.CloudInitSeedGenerator
 import com.droidforge.virtualphone.vm.DiskImageManager
 import com.droidforge.virtualphone.vm.GuestAdbClient
@@ -13,6 +18,7 @@ import com.droidforge.virtualphone.vm.GuestOsType
 import com.droidforge.virtualphone.vm.GuestVmEngine
 import com.droidforge.virtualphone.vm.InputRoute
 import com.droidforge.virtualphone.vm.UbuntuDownloadManager
+import com.droidforge.virtualphone.vm.VirtualDeviceStatus
 import com.droidforge.virtualphone.vm.VmLaunchConfig
 import com.droidforge.virtualphone.vm.VmLifecycleState
 import org.junit.Assert.assertEquals
@@ -516,5 +522,116 @@ class DualOsVmUnitTest {
             pureDexApk.delete()
             bogusFile.delete()
         }
+    }
+
+    @Test
+    fun bundleCompletenessUiStateControlGatingAndResolutionFilteringWorkAccurately() {
+        // 1. Bundle completeness validation must reject partial Direct Kernel / optional-only bundles
+        val partialKernelOnly = AndroidGuestManager.validateExtractedBundleCompleteness(
+            listOf(AndroidComponentType.KERNEL, AndroidComponentType.INITRD)
+        )
+        assertTrue("Kernel without system.img must be rejected", partialKernelOnly.isFailure)
+        assertTrue(partialKernelOnly.exceptionOrNull()?.message?.contains("system.img") == true)
+
+        val partialSystemOnly = AndroidGuestManager.validateExtractedBundleCompleteness(
+            listOf(AndroidComponentType.SYSTEM, AndroidComponentType.VENDOR)
+        )
+        assertTrue("System without Image or vda.qcow2 must be rejected", partialSystemOnly.isFailure)
+        assertTrue(partialSystemOnly.exceptionOrNull()?.message?.contains("Image") == true)
+
+        val optionalOnly = AndroidGuestManager.validateExtractedBundleCompleteness(
+            listOf(AndroidComponentType.VENDOR, AndroidComponentType.EFI_VARS)
+        )
+        assertTrue("Optional-only archive must be rejected", optionalOnly.isFailure)
+
+        val completeDirect = AndroidGuestManager.validateExtractedBundleCompleteness(
+            listOf(AndroidComponentType.KERNEL, AndroidComponentType.SYSTEM)
+        )
+        assertEquals(AndroidBootProfile.DIRECT_KERNEL, completeDirect.getOrThrow())
+
+        val completeUefi = AndroidGuestManager.validateExtractedBundleCompleteness(
+            listOf(AndroidComponentType.UEFI_SYSTEM_DISK, AndroidComponentType.EFI_VARS, AndroidComponentType.USERDATA)
+        )
+        assertEquals(AndroidBootProfile.UEFI_DISK, completeUefi.getOrThrow())
+
+        // 2. Virtual phone UI status state mapping
+        val missingComp = AndroidComponentStatus("Missing", File("/tmp/none"), false, false, 0L, "Missing", null, "")
+        val emptyReport = AndroidReadinessReport(
+            bootProfile = AndroidBootProfile.NONE,
+            kernel = missingComp,
+            initrd = missingComp,
+            systemDisk = missingComp,
+            vendorDisk = missingComp,
+            dtb = missingComp,
+            uefiSystemDisk = missingComp,
+            efiVars = missingComp,
+            userdataDisk = missingComp,
+            importedFiles = emptyList(),
+            missingFiles = listOf("vda.qcow2"),
+            state = AndroidReadinessState.MISSING_FILES,
+            isBootable = false,
+            incompatibleReasons = emptyList(),
+            summary = "System files missing"
+        )
+        val bootableReport = emptyReport.copy(
+            bootProfile = AndroidBootProfile.UEFI_DISK,
+            importedFiles = listOf("vda.qcow2", "userdata.qcow2"),
+            missingFiles = emptyList(),
+            state = AndroidReadinessState.READY_TO_BOOT,
+            isBootable = true
+        )
+        val incompatibleReport = emptyReport.copy(
+            importedFiles = emptyList(),
+            state = AndroidReadinessState.INCOMPATIBLE_FILES,
+            incompatibleReasons = listOf("Corrupted vda.qcow2")
+        )
+
+        assertEquals(
+            VirtualDeviceStatus.NOT_CREATED,
+            GuestVmEngine.resolveVirtualDeviceStatus(false, false, VmLifecycleState.MISSING_FILES, AndroidBootStage.OFFLINE, true, emptyReport)
+        )
+        assertEquals(
+            VirtualDeviceStatus.NOT_READY,
+            GuestVmEngine.resolveVirtualDeviceStatus(false, false, VmLifecycleState.STOPPED, AndroidBootStage.OFFLINE, false, bootableReport)
+        )
+        assertEquals(
+            VirtualDeviceStatus.STOPPED,
+            GuestVmEngine.resolveVirtualDeviceStatus(false, false, VmLifecycleState.STOPPED, AndroidBootStage.OFFLINE, true, bootableReport)
+        )
+        assertEquals(
+            VirtualDeviceStatus.STARTING,
+            GuestVmEngine.resolveVirtualDeviceStatus(true, false, VmLifecycleState.BOOTING, AndroidBootStage.KERNEL_BOOTING, true, bootableReport)
+        )
+        assertEquals(
+            VirtualDeviceStatus.RUNNING,
+            GuestVmEngine.resolveVirtualDeviceStatus(true, true, VmLifecycleState.RUNNING, AndroidBootStage.SYSTEM_READY, true, bootableReport)
+        )
+        assertEquals(
+            VirtualDeviceStatus.ERROR,
+            GuestVmEngine.resolveVirtualDeviceStatus(false, false, VmLifecycleState.ERROR, AndroidBootStage.BOOT_FAILED, true, incompatibleReport)
+        )
+
+        // 3. Hardware controls (Power/Home/Back/Vol/Keyboard) must stay locked until Android finishes booting
+        assertFalse(GuestVmEngine.areAndroidGuestControlsEnabled(false, false, VmLifecycleState.STOPPED, AndroidBootStage.OFFLINE))
+        assertFalse(GuestVmEngine.areAndroidGuestControlsEnabled(true, false, VmLifecycleState.BOOTING, AndroidBootStage.KERNEL_BOOTING))
+        assertFalse(GuestVmEngine.areAndroidGuestControlsEnabled(true, false, VmLifecycleState.BOOTING, AndroidBootStage.GRAPHICS_ACTIVE))
+        assertTrue(GuestVmEngine.areAndroidGuestControlsEnabled(true, true, VmLifecycleState.RUNNING, AndroidBootStage.SYSTEM_READY))
+        assertTrue(GuestVmEngine.areAndroidGuestControlsEnabled(true, false, VmLifecycleState.BOOTING, AndroidBootStage.GRAPHICS_ACTIVE, adbBootCompleted = true))
+
+        // 4. Device hardware & resolution options adapt strictly to genuinely supported host profiles
+        val compatArm32 = GuestVmEngine.evaluateAndroidHostCompatibilityMetrics("armeabi-v7a", false, 4096L, 2200L, false, 8L * 1024L * 1024L * 1024L)
+        assertTrue(GuestVmEngine.availableRamOptionsForHost(compatArm32).isEmpty())
+        assertFalse(AndroidDisplayResolution.HD_720X1280.isSupportedOn(compatArm32, 768))
+
+        val compat4GbArm64 = GuestVmEngine.evaluateAndroidHostCompatibilityMetrics("arm64-v8a", true, 4096L, 2200L, false, 8L * 1024L * 1024L * 1024L)
+        assertEquals(listOf(2048, 3072), GuestVmEngine.availableRamOptionsForHost(compat4GbArm64))
+        assertTrue(AndroidDisplayResolution.SD_540X960.isSupportedOn(compat4GbArm64, 2048))
+        assertTrue(AndroidDisplayResolution.HD_720X1280.isSupportedOn(compat4GbArm64, 2048))
+        assertFalse("FHD requires >= 6 GB host RAM", AndroidDisplayResolution.FHD_1080X1920.isSupportedOn(compat4GbArm64, 3072))
+
+        val compat8GbArm64 = GuestVmEngine.evaluateAndroidHostCompatibilityMetrics("arm64-v8a", true, 8192L, 5000L, false, 12L * 1024L * 1024L * 1024L)
+        assertTrue(AndroidDisplayResolution.FHD_1080X1920.isSupportedOn(compat8GbArm64, 3072))
+        assertEquals(listOf(2, 4, 6), GuestVmEngine.availableCpuCountsForHost(is64BitHost = true, hostCores = 6))
+        assertEquals(listOf(1, 2), GuestVmEngine.availableCpuCountsForHost(is64BitHost = false, hostCores = 4))
     }
 }

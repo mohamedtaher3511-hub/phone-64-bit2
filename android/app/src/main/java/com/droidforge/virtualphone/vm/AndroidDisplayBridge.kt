@@ -150,6 +150,22 @@ class AndroidDisplayBridge(
 
     var statsListener: DisplayStatsListener? = null
 
+    fun setPreferredResolution(width: Int, height: Int) {
+        val safeWidth = width.coerceIn(320, 2560)
+        val safeHeight = height.coerceIn(480, 2560)
+        if (!stats.connected) {
+            guestWidth = safeWidth
+            guestHeight = safeHeight
+            val needed = safeWidth * safeHeight * 4
+            if (rawFrameBuffer.size < needed) {
+                rawFrameBuffer = ByteArray(needed)
+            }
+            if (isSurfaceAttached.get()) {
+                engine.setSurfaceGeometry(safeWidth, safeHeight, SURFACE_FORMAT_RGBX_8888)
+            }
+        }
+    }
+
     fun start() {
         if (isRunning.getAndSet(true)) return
         displayExecutor.execute { runDisplayLoop() }
@@ -158,7 +174,7 @@ class AndroidDisplayBridge(
     fun stop() {
         isRunning.set(false)
         closeSocket()
-        updateStats { copy(connected = false, fps = 0, inputPath = "IDLE", lastError = "VM STOPPED") }
+        updateStats { copy(connected = false, fps = 0, framesRendered = 0L, inputPath = "IDLE", lastError = "VM STOPPED") }
     }
 
     fun release() {

@@ -20,6 +20,33 @@ enum class GuestOsType {
     ANDROID
 }
 
+enum class AndroidDisplayResolution(
+    val width: Int,
+    val height: Int,
+    val label: String,
+    val minHostRamMb: Long,
+    val minGuestRamMb: Int
+) {
+    SD_540X960(540, 960, "540x960 (Low RAM)", 2048L, 2048),
+    HD_720X1280(720, 1280, "720x1280 (HD Portrait)", 2048L, 2048),
+    FHD_1080X1920(1080, 1920, "1080x1920 (FHD Portrait)", 6144L, 3072);
+
+    fun isSupportedOn(compat: AndroidHostCompatibility, selectedRamMb: Int): Boolean {
+        if (!compat.canLaunch) return false
+        if (compat.totalHostRamMb > 0L && compat.totalHostRamMb < minHostRamMb) return false
+        return selectedRamMb >= minGuestRamMb
+    }
+}
+
+enum class VirtualDeviceStatus(val label: String) {
+    NOT_CREATED("Not Created"),
+    NOT_READY("Not Ready"),
+    STARTING("Starting"),
+    RUNNING("Running"),
+    STOPPED("Stopped"),
+    ERROR("Error")
+}
+
 data class AndroidGuestLaunchConfig(
     val bootProfile: AndroidBootProfile = AndroidBootProfile.DIRECT_KERNEL,
     val biosPath: String? = null,
@@ -34,6 +61,8 @@ data class AndroidGuestLaunchConfig(
     val dtbPath: String? = null,
     val userdataDiskPath: String? = null,
     val kernelAppend: String = AndroidGuestManager.RECOMMENDED_KERNEL_APPEND,
+    val displayWidth: Int = AndroidDisplayBridge.DEFAULT_GUEST_WIDTH,
+    val displayHeight: Int = AndroidDisplayBridge.DEFAULT_GUEST_HEIGHT,
     val enableVirtioGpu: Boolean = true,
     val enableVirtioInput: Boolean = true
 )
@@ -195,6 +224,76 @@ class GuestVmEngine(private val context: Context) {
                 freeStorageBytes = freeStorageBytes,
                 reason = "ARM64 host compatible: ${selectedRam} MB guest RAM (host ${availHostRamMb} MB free / ${totalHostRamMb} MB total), tcg,thread=multi."
             )
+        }
+
+        fun availableCpuCountsForHost(
+            is64BitHost: Boolean,
+            hostCores: Int = Runtime.getRuntime().availableProcessors()
+        ): List<Int> {
+            val cappedHost = hostCores.coerceIn(1, 8)
+            val candidates = if (is64BitHost) {
+                listOf(2, 4, 6, 8).filter { it <= cappedHost }
+            } else {
+                listOf(1, 2).filter { it <= cappedHost }
+            }
+            return candidates.ifEmpty { listOf(cappedHost) }
+        }
+
+        fun availableRamOptionsForHost(compat: AndroidHostCompatibility): List<Int> {
+            if (!compat.is64BitHost) return emptyList()
+            val maxSafeGuest = if (compat.totalHostRamMb > 0L) {
+                (compat.totalHostRamMb - 512L).coerceAtLeast(0L)
+            } else {
+                4096L
+            }
+            return listOf(2048, 3072, 4096).filter { it.toLong() <= maxSafeGuest }
+        }
+
+        fun resolveVirtualDeviceStatus(
+            isProcessAlive: Boolean,
+            isGuestRunning: Boolean,
+            lifecycleState: VmLifecycleState,
+            bootStage: AndroidBootStage,
+            hostCompatible: Boolean,
+            readiness: AndroidReadinessReport?
+        ): VirtualDeviceStatus {
+            return when {
+                lifecycleState == VmLifecycleState.ERROR || bootStage == AndroidBootStage.BOOT_FAILED ->
+                    VirtualDeviceStatus.ERROR
+                isProcessAlive && (
+                    isGuestRunning ||
+                        lifecycleState == VmLifecycleState.RUNNING ||
+                        bootStage == AndroidBootStage.SYSTEM_READY
+                    ) ->
+                    VirtualDeviceStatus.RUNNING
+                isProcessAlive ->
+                    VirtualDeviceStatus.STARTING
+                readiness?.state == AndroidReadinessState.INCOMPATIBLE_FILES ->
+                    VirtualDeviceStatus.ERROR
+                readiness == null || (readiness.importedFiles.isEmpty() && readiness.state == AndroidReadinessState.MISSING_FILES) ->
+                    VirtualDeviceStatus.NOT_CREATED
+                !hostCompatible ->
+                    VirtualDeviceStatus.NOT_READY
+                readiness.isBootable ->
+                    VirtualDeviceStatus.STOPPED
+                else ->
+                    VirtualDeviceStatus.NOT_READY
+            }
+        }
+
+        fun areAndroidGuestControlsEnabled(
+            isProcessAlive: Boolean,
+            isGuestRunning: Boolean,
+            lifecycleState: VmLifecycleState,
+            bootStage: AndroidBootStage,
+            adbBootCompleted: Boolean = false
+        ): Boolean {
+            return isProcessAlive && (
+                isGuestRunning ||
+                    lifecycleState == VmLifecycleState.RUNNING ||
+                    bootStage == AndroidBootStage.SYSTEM_READY ||
+                    adbBootCompleted
+                )
         }
     }
 
@@ -466,7 +565,9 @@ class GuestVmEngine(private val context: Context) {
                     )
                 }
                 if (android.enableVirtioGpu) {
-                    args += listOf("-device", "virtio-gpu-pci")
+                    val xres = android.displayWidth.coerceIn(320, 2560)
+                    val yres = android.displayHeight.coerceIn(480, 2560)
+                    args += listOf("-device", "virtio-gpu-pci,edid=on,xres=$xres,yres=$yres")
                 }
                 if (android.enableVirtioInput) {
                     // USB XHCI + HID works across UEFI GOP, GRUB boot menu, Linux kernel, and Android
@@ -510,7 +611,9 @@ class GuestVmEngine(private val context: Context) {
                 }
 
                 if (android.enableVirtioGpu) {
-                    args += listOf("-device", "virtio-gpu-pci")
+                    val xres = android.displayWidth.coerceIn(320, 2560)
+                    val yres = android.displayHeight.coerceIn(480, 2560)
+                    args += listOf("-device", "virtio-gpu-pci,edid=on,xres=$xres,yres=$yres")
                 }
 
                 if (android.enableVirtioInput) {
@@ -566,6 +669,11 @@ class GuestVmEngine(private val context: Context) {
     }
 
     fun startVirtualMachine(config: VmLaunchConfig, listener: VmEventListener): Int {
+        if (isRunning()) {
+            val activePid = currentPid
+            listener.onOutput("WARN: QEMU VM is already running (pid=$activePid).", false)
+            return activePid
+        }
         updateLifecycle(VmLifecycleState.VERIFYING_FILES, "Verifying QEMU binary and guest images...", listener)
         val qemuBin = getNativeQemuBinaryPath()
         if (!nativeFileExistsExecutable(qemuBin)) {

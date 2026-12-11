@@ -721,6 +721,34 @@ class AndroidGuestManager(private val context: Context) {
                 fos.fd.sync()
             }
         }
+
+        fun validateExtractedBundleCompleteness(componentTypes: Collection<AndroidComponentType>): Result<AndroidBootProfile> {
+            val distinct = componentTypes.toSet()
+            return when {
+                distinct.contains(AndroidComponentType.UEFI_SYSTEM_DISK) ->
+                    Result.success(AndroidBootProfile.UEFI_DISK)
+                distinct.contains(AndroidComponentType.KERNEL) && distinct.contains(AndroidComponentType.SYSTEM) ->
+                    Result.success(AndroidBootProfile.DIRECT_KERNEL)
+                distinct.contains(AndroidComponentType.KERNEL) ->
+                    Result.failure(
+                        IllegalStateException(
+                            "Incomplete Direct Kernel bundle: found ARM64 Image but missing system.img."
+                        )
+                    )
+                distinct.contains(AndroidComponentType.SYSTEM) ->
+                    Result.failure(
+                        IllegalStateException(
+                            "Incomplete Direct Kernel bundle: found system.img but missing ARM64 Image (or UEFI vda.qcow2)."
+                        )
+                    )
+                else ->
+                    Result.failure(
+                        IllegalStateException(
+                            "Incomplete Android bundle: expected bootable vda.qcow2 (LineageOS UEFI) or both Image + system.img."
+                        )
+                    )
+            }
+        }
     }
 
     private val androidDir = File(context.filesDir, ANDROID_SUBDIR)
@@ -1214,11 +1242,9 @@ class AndroidGuestManager(private val context: Context) {
                 }
             }
 
-            val hasPrimaryOs = extracted.any {
-                it.first == AndroidComponentType.UEFI_SYSTEM_DISK || it.first == AndroidComponentType.KERNEL
-            }
-            if (extracted.isEmpty() || !hasPrimaryOs) {
-                return Result.failure(IllegalStateException("ZIP archive contains no bootable Android QEMU ARM64 image (expected vda.qcow2 or Image + system.img)."))
+            val completeness = validateExtractedBundleCompleteness(extracted.map { it.first })
+            if (completeness.isFailure) {
+                return Result.failure(completeness.exceptionOrNull()!!)
             }
 
             // Commit atomically ONLY after all bundle entries passed validation (previous bundle stays untouched if any failed above)
@@ -1254,13 +1280,17 @@ class AndroidGuestManager(private val context: Context) {
     fun importComponentFromUri(
         uri: Uri,
         type: AndroidComponentType,
-        listener: DiskImportListener? = null
+        listener: DiskImportListener? = null,
+        cancelled: AtomicBoolean? = null
     ): Result<File> {
         val paths = getPaths()
         val stagingDir = File(paths.baseDir, "staging-${System.currentTimeMillis()}")
         stagingDir.mkdirs()
 
         try {
+            if (cancelled?.get() == true) {
+                return Result.failure(IOException("Import cancelled by user"))
+            }
             try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: SecurityException) {
@@ -1297,6 +1327,9 @@ class AndroidGuestManager(private val context: Context) {
                     var bytesCopied = 0L
                     var read: Int
                     while (inStream.read(buffer).also { read = it } != -1) {
+                        if (cancelled?.get() == true) {
+                            return Result.failure(IOException("Import cancelled by user"))
+                        }
                         outStream.write(buffer, 0, read)
                         bytesCopied += read
                         listener?.onProgress(type.fileName, bytesCopied, totalBytes)
@@ -1343,46 +1376,64 @@ class AndroidGuestManager(private val context: Context) {
 
     fun importBundleFromUris(
         uris: List<Uri>,
-        listener: DiskImportListener? = null
+        listener: DiskImportListener? = null,
+        cancelled: AtomicBoolean? = null
     ): AndroidBundleImportResult {
         val imported = mutableListOf<Pair<AndroidComponentType, String>>()
         val rejected = mutableListOf<Pair<String, String>>()
         val resolver = context.contentResolver
         val paths = getPaths()
+        val looseStagingDir = File(paths.baseDir, "staging-bundle-${System.currentTimeMillis()}")
+        looseStagingDir.mkdirs()
 
-        for (uri in uris) {
-            try {
-                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: SecurityException) {
-            } catch (_: UnsupportedOperationException) {
-            }
+        val stagedLoose = mutableListOf<Triple<AndroidComponentType, File, String>>()
+        var looseComponentFailed = false
 
-            var fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "unknown"
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val name = cursor.getString(idx)
-                        if (!name.isNullOrBlank()) fileName = name
+        try {
+            for (uri in uris) {
+                if (cancelled?.get() == true) {
+                    rejected += "Bundle Import" to "Import cancelled by user"
+                    return AndroidBundleImportResult(imported, rejected)
+                }
+                try {
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: SecurityException) {
+                } catch (_: UnsupportedOperationException) {
+                }
+
+                var fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "unknown"
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            val name = cursor.getString(idx)
+                            if (!name.isNullOrBlank()) fileName = name
+                        }
                     }
                 }
-            }
 
-            // Detect .zip bundles (such as UTM-VM-lineage-*.zip) cleanly
-            if (fileName.lowercase(Locale.US).endsWith(".zip")) {
-                val stagingDir = File(paths.baseDir, "staging-zip-${System.currentTimeMillis()}")
-                stagingDir.mkdirs()
+                val isNamedZip = fileName.lowercase(Locale.US).endsWith(".zip")
+                val tmpInput = File(looseStagingDir, "${System.nanoTime()}-$fileName")
+                var sniffedZip = isNamedZip
+
                 try {
-                    val tmpZip = File(stagingDir, fileName)
                     val stream = resolver.openInputStream(uri)
                         ?: throw IOException("Cannot read $fileName")
                     stream.use { inS ->
-                        FileOutputStream(tmpZip).use { outS ->
+                        FileOutputStream(tmpInput).use { outS ->
                             val buf = ByteArray(131072)
                             var copied = 0L
+                            var checkedMagic = false
                             while (true) {
+                                if (cancelled?.get() == true) {
+                                    throw IOException("Import cancelled by user")
+                                }
                                 val n = inS.read(buf)
                                 if (n < 0) break
+                                if (!checkedMagic && n >= 4) {
+                                    checkedMagic = true
+                                    if (isZipHeader(buf, n)) sniffedZip = true
+                                }
                                 outS.write(buf, 0, n)
                                 copied += n
                                 listener?.onProgress(fileName, copied, -1L)
@@ -1391,36 +1442,82 @@ class AndroidGuestManager(private val context: Context) {
                             outS.fd.sync()
                         }
                     }
-                    val zRes = extractAndStageZipBundle(tmpZip, stagingDir, listener)
-                    if (zRes.isSuccess) {
-                        zRes.getOrThrow().forEach { (type, dest) ->
-                            val v = validateComponentFile(dest, type)
-                            imported += type to "${dest.name} (${v.detectedFormat})"
+
+                    if (sniffedZip) {
+                        val zipStagingDir = File(looseStagingDir, "zip-${System.nanoTime()}").apply { mkdirs() }
+                        val zRes = extractAndStageZipBundle(tmpInput, zipStagingDir, listener)
+                        tmpInput.delete()
+                        zipStagingDir.deleteRecursively()
+                        if (zRes.isSuccess) {
+                            zRes.getOrThrow().forEach { (type, dest) ->
+                                val v = validateComponentFile(dest, type)
+                                imported += type to "${dest.name} (${v.detectedFormat})"
+                            }
+                        } else {
+                            rejected += fileName to (zRes.exceptionOrNull()?.message ?: "Invalid Android ZIP bundle")
+                        }
+                        continue
+                    }
+
+                    val type = classifyFilename(fileName)
+                    if (type == null) {
+                        tmpInput.delete()
+                        rejected += fileName to "Unrecognized Android filename (expected UTM-VM-*.zip, vda.qcow2, efi_vars.fd, Image/boot.img, ramdisk.img, system.img, vendor.img, or *.dtb)."
+                        continue
+                    }
+
+                    val normalized = normalizeAndValidateStagedComponent(tmpInput, type, looseStagingDir, listener)
+                    if (tmpInput.exists() && normalized.getOrNull()?.none { it.second.canonicalPath == tmpInput.canonicalPath } == true) {
+                        tmpInput.delete()
+                    }
+                    if (normalized.isSuccess) {
+                        normalized.getOrThrow().forEach { (normType, stagedFile) ->
+                            stagedLoose += Triple(normType, stagedFile, fileName)
                         }
                     } else {
-                        rejected += fileName to (zRes.exceptionOrNull()?.message ?: "Invalid Android ZIP bundle")
+                        looseComponentFailed = true
+                        rejected += fileName to (normalized.exceptionOrNull()?.message ?: "Validation failed")
                     }
                 } catch (e: Exception) {
-                    rejected += fileName to (e.message ?: "ZIP import failed")
-                } finally {
-                    stagingDir.deleteRecursively()
+                    tmpInput.delete()
+                    looseComponentFailed = true
+                    rejected += fileName to (e.message ?: "Import failed")
                 }
-                continue
             }
 
-            val type = classifyFilename(fileName)
-            if (type == null) {
-                rejected += fileName to "Unrecognized Android filename (expected UTM-VM-*.zip, vda.qcow2, efi_vars.fd, Image/boot.img, ramdisk.img, system.img, vendor.img, or *.dtb)."
-                continue
+            if (stagedLoose.isNotEmpty()) {
+                val completeness = validateExtractedBundleCompleteness(stagedLoose.map { it.first })
+                if (looseComponentFailed) {
+                    rejected += "Bundle Selection" to "Aborted loose bundle commit because one or more selected components failed validation. Existing system files were preserved."
+                } else if (completeness.isFailure) {
+                    val names = stagedLoose.joinToString(", ") { it.third }
+                    rejected += names to "${completeness.exceptionOrNull()?.message} Select a complete .zip bundle, vda.qcow2, or both Image + system.img (use Advanced Importers for individual files)."
+                } else {
+                    for ((normType, stagedFile, origName) in stagedLoose) {
+                        val dest = destinationForType(paths, normType)
+                        if (normType == AndroidComponentType.USERDATA &&
+                            dest.exists() &&
+                            diskManager.validateQcow2File(dest).valid
+                        ) {
+                            stagedFile.delete()
+                            imported += normType to "$origName -> ${dest.name} (Preserved existing userdata)"
+                            continue
+                        }
+                        if (dest.exists() && !dest.delete()) {
+                            throw IOException("Unable to replace ${dest.name}")
+                        }
+                        if (!stagedFile.renameTo(dest)) {
+                            throw IOException("Failed committing ${dest.name}")
+                        }
+                        val validation = validateComponentFile(dest, normType)
+                        imported += normType to "$origName -> ${dest.name} (${validation.detectedFormat})"
+                    }
+                }
             }
-            val res = importComponentFromUri(uri, type, listener)
-            if (res.isSuccess) {
-                val dest = res.getOrThrow()
-                val validation = validateComponentFile(dest, type)
-                imported += type to "$fileName -> ${dest.name} (${validation.detectedFormat})"
-            } else {
-                rejected += fileName to (res.exceptionOrNull()?.message ?: "Validation failed")
-            }
+        } catch (t: Throwable) {
+            rejected += "Bundle Commit" to (t.message ?: "Failed committing Android bundle")
+        } finally {
+            looseStagingDir.deleteRecursively()
         }
         return AndroidBundleImportResult(imported, rejected)
     }
